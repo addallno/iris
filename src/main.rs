@@ -26,45 +26,45 @@ enum Cmd {
         /// 监听地址
         #[arg(long, default_value = "0.0.0.0")]
         bind: String,
-        /// 监听端口（缺省取配置，否则 18888）
+        /// 监听端口，缺省取配置，否则 18888
         #[arg(long)]
         port: Option<u16>,
-        /// 认证密码（缺省取配置）
+        /// 认证密码，缺省取配置
         #[arg(long)]
         password: Option<String>,
     },
-    /// 在子进程环境执行命令，流量经代理（LD_PRELOAD 接管）
+    /// 在子进程环境执行命令，流量经代理 — LD_PRELOAD 接管
     Run {
-        /// 服务端地址 host:port（缺省取配置）
+        /// 服务端地址 host:port，缺省取配置
         #[arg(long)]
         server: Option<String>,
-        /// 认证密码（缺省取配置）
+        /// 认证密码，缺省取配置
         #[arg(long)]
         password: Option<String>,
-        /// 要执行的命令及其参数（建议用 -- 分隔）
+        /// 要执行的命令及其参数，建议用 -- 分隔
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
     /// 打开一个走代理的交互 shell
     Shell {
-        /// 服务端地址 host:port（缺省取配置）
+        /// 服务端地址 host:port，缺省取配置
         #[arg(long)]
         server: Option<String>,
-        /// 认证密码（缺省取配置）
+        /// 认证密码，缺省取配置
         #[arg(long)]
         password: Option<String>,
     },
     /// 生成认证密码
     Keygen {
-        /// 写入配置（serve.password 与 client.password 同值）
+        /// 写入配置，serve.password 与 client.password 同值
         #[arg(long)]
         set: bool,
     },
-    /// 显示配置路径与内容（密码打码）
+    /// 显示配置路径与内容，密码打码
     Config,
     /// 显示版本
     Version,
-    /// 内部命令：run/shell 的入口子进程（本地 SOCKS 入口，勿直接调用）
+    /// 内部命令：run/shell 的入口子进程，本地 SOCKS 入口，勿直接调用
     #[command(name = "__entry", hide = true)]
     Entry {
         #[arg(long)]
@@ -87,7 +87,7 @@ fn render_top_help() {
     let cmd = Cli::command();
     eprintln!("iris — 网络中转代理");
     eprintln!();
-    eprintln!("  用法: iris [OPTIONS] <COMMAND>");
+    eprintln!("  Usage: iris [OPTIONS] <COMMAND>");
     eprintln!();
     eprintln!("Subcommands:");
     for (_, subs) in TOP_GROUPS {
