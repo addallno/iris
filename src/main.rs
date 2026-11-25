@@ -1,0 +1,153 @@
+mod client;
+mod config;
+mod dns;
+mod proto;
+mod run;
+mod server;
+mod util;
+
+use clap::{CommandFactory, Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "iris",
+    version,
+    about = "网络中转代理：把当前网络暴露为 HTTP/SOCKS5 入口，配套 client 接管流量"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 启动服务端：单端口自适应加密 / SOCKS5 / HTTP 入口
+    Serve {
+        /// 监听地址
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+        /// 监听端口（缺省取配置，否则 18888）
+        #[arg(long)]
+        port: Option<u16>,
+        /// 认证密码（缺省取配置）
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// 在子进程环境执行命令，流量经代理（LD_PRELOAD 接管）
+    Run {
+        /// 服务端地址 host:port（缺省取配置）
+        #[arg(long)]
+        server: Option<String>,
+        /// 认证密码（缺省取配置）
+        #[arg(long)]
+        password: Option<String>,
+        /// 要执行的命令及其参数（建议用 -- 分隔）
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// 打开一个走代理的交互 shell
+    Shell {
+        /// 服务端地址 host:port（缺省取配置）
+        #[arg(long)]
+        server: Option<String>,
+        /// 认证密码（缺省取配置）
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// 生成认证密码
+    Keygen {
+        /// 写入配置（serve.password 与 client.password 同值）
+        #[arg(long)]
+        set: bool,
+    },
+    /// 显示配置路径与内容（密码打码）
+    Config,
+    /// 显示版本
+    Version,
+    /// 内部命令：run/shell 的入口子进程（本地 SOCKS 入口，勿直接调用）
+    #[command(name = "__entry", hide = true)]
+    Entry {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        password: String,
+    },
+}
+
+/// 顶层分组：组名只决定顺序（fqdt render_top_help 先例，不打印组名）
+const TOP_GROUPS: &[(&str, &[&str])] = &[
+    ("服务", &["serve"]),
+    ("接管", &["run", "shell"]),
+    ("配置", &["keygen", "config"]),
+    ("其他", &["version"]),
+];
+
+/// 手写顶层 help：子命令按分类顺序平铺 + Options
+fn render_top_help() {
+    let cmd = Cli::command();
+    eprintln!("iris — 网络中转代理");
+    eprintln!();
+    eprintln!("  用法: iris [OPTIONS] <COMMAND>");
+    eprintln!();
+    eprintln!("Subcommands:");
+    for (_, subs) in TOP_GROUPS {
+        for s in *subs {
+            let about = cmd
+                .find_subcommand(s)
+                .and_then(|c| c.get_about())
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            let first = about.lines().next().unwrap_or("").to_string();
+            eprintln!("  {s:<9} {first}");
+        }
+    }
+    eprintln!();
+    eprintln!("Options:");
+    eprintln!("  -h, --help     查看帮助");
+    eprintln!("  -V, --version  显示版本");
+}
+
+/// 顶层 help 请求判定：裸调用 / --help / -h / help，且尚未出现子命令
+fn top_help_requested(args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    if args.len() == 1 && args[0] == "help" {
+        return true;
+    }
+    let mut saw_sub = false;
+    for a in args {
+        if a == "--help" || a == "-h" {
+            return !saw_sub;
+        }
+        if !a.starts_with('-') {
+            saw_sub = true;
+        }
+    }
+    false
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if top_help_requested(&args) {
+        render_top_help();
+        return;
+    }
+    let cli = Cli::parse();
+    let result: Result<(), String> = match cli.cmd {
+        Cmd::Serve { .. } => todo!("Task 7"),
+        Cmd::Run { .. } => todo!("Task 11"),
+        Cmd::Shell { .. } => todo!("Task 11"),
+        Cmd::Keygen { .. } => todo!("Task 2"),
+        Cmd::Config => todo!("Task 2"),
+        Cmd::Version => {
+            println!("iris {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Cmd::Entry { .. } => todo!("Task 11"),
+    };
+    if let Err(e) = result {
+        util::err(&e);
+        std::process::exit(1);
+    }
+}
