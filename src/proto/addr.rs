@@ -26,6 +26,11 @@ impl TargetAddr {
             }
             TargetAddr::Domain(host, port) => {
                 let name = host.as_bytes();
+                assert!(
+                    name.len() <= u8::MAX as usize,
+                    "域名超长：{} 字节 > 上限 255，拒绝编码",
+                    name.len()
+                );
                 let mut out = vec![0x03, name.len() as u8];
                 out.extend_from_slice(name);
                 out.extend_from_slice(&port.to_be_bytes());
@@ -127,6 +132,13 @@ mod tests {
         assert!(TargetAddr::decode(&[0x01, 1, 2]).is_err());
         assert!(TargetAddr::decode(&[0x03, 20, b'a']).is_err());
         assert!(TargetAddr::decode(&[]).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "域名超长")]
+    fn encode_rejects_oversized_domain() {
+        let long = "a".repeat(300);
+        let _ = TargetAddr::Domain(long, 443).encode();
     }
 
     #[test]
