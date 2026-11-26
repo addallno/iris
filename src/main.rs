@@ -161,25 +161,16 @@ fn run(cli: Cli) -> Result<(), String> {
             let path = config::config_path();
             let cfg = config::load()?;
             eprintln!("  路径 {}", path.display());
-            let mask = |s: &str| -> String {
-                if s.is_empty() {
-                    "(未设置)".into()
-                } else if s.len() > 4 {
-                    format!("***{}", &s[s.len() - 4..])
-                } else {
-                    "***".into()
-                }
-            };
             eprintln!(
                 "  [client] server={} password={}",
                 cfg.client.server,
-                mask(&cfg.client.password)
+                mask_pw(&cfg.client.password)
             );
             eprintln!(
                 "  [serve]  bind={} port={} password={}",
                 cfg.serve.bind,
                 cfg.serve.port,
-                mask(&cfg.serve.password)
+                mask_pw(&cfg.serve.password)
             );
             Ok(())
         }
@@ -188,5 +179,37 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Entry { .. } => todo!("Task 11"),
+    }
+}
+
+/// 密码打码：空=未设置，≤4 字符全遮，否则保留末 4 字符（按字符不按字节，多字节不 panic）
+fn mask_pw(s: &str) -> String {
+    if s.is_empty() {
+        return "(未设置)".into();
+    }
+    let n = s.chars().count();
+    if n > 4 {
+        let tail: String = s.chars().skip(n - 4).collect();
+        format!("***{tail}")
+    } else {
+        "***".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mask_pw;
+
+    #[test]
+    fn mask_pw_keeps_last_4_ascii() {
+        assert_eq!(mask_pw("abcdef123456"), "***3456");
+        assert_eq!(mask_pw("ab12"), "***");
+        assert_eq!(mask_pw(""), "(未设置)");
+    }
+
+    #[test]
+    fn mask_pw_multibyte_no_panic() {
+        assert_eq!(mask_pw("中文密码测试"), "***密码测试");
+        assert_eq!(mask_pw("中"), "***");
     }
 }
