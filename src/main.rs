@@ -134,20 +134,59 @@ fn main() {
         return;
     }
     let cli = Cli::parse();
-    let result: Result<(), String> = match cli.cmd {
+    if let Err(e) = run(cli) {
+        util::err(&e);
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.cmd {
         Cmd::Serve { .. } => todo!("Task 7"),
         Cmd::Run { .. } => todo!("Task 11"),
         Cmd::Shell { .. } => todo!("Task 11"),
-        Cmd::Keygen { .. } => todo!("Task 2"),
-        Cmd::Config => todo!("Task 2"),
+        Cmd::Keygen { set } => {
+            let pw = config::gen_password();
+            if set {
+                let mut cfg = config::load()?;
+                cfg.client.password = pw.clone();
+                cfg.serve.password = pw.clone();
+                config::save(&cfg)?;
+                util::ok(&format!("密码已写入 {}", config::config_path().display()));
+            }
+            println!("{pw}");
+            Ok(())
+        }
+        Cmd::Config => {
+            let path = config::config_path();
+            let cfg = config::load()?;
+            eprintln!("  路径 {}", path.display());
+            let mask = |s: &str| -> String {
+                if s.is_empty() {
+                    "(未设置)".into()
+                } else if s.len() > 4 {
+                    format!("***{}", &s[s.len() - 4..])
+                } else {
+                    "***".into()
+                }
+            };
+            eprintln!(
+                "  [client] server={} password={}",
+                cfg.client.server,
+                mask(&cfg.client.password)
+            );
+            eprintln!(
+                "  [serve]  bind={} port={} password={}",
+                cfg.serve.bind,
+                cfg.serve.port,
+                mask(&cfg.serve.password)
+            );
+            Ok(())
+        }
         Cmd::Version => {
             println!("iris {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Cmd::Entry { .. } => todo!("Task 11"),
-    };
-    if let Err(e) = result {
-        util::err(&e);
-        std::process::exit(1);
     }
 }
