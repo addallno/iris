@@ -92,6 +92,8 @@ fn rand_bytes(n: usize) -> Vec<u8> {
     v
 }
 
+/// 客户端握手（Task 8 client 接线前仅测试使用，故单独豁免）
+#[allow(dead_code)]
 pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     password: &str,

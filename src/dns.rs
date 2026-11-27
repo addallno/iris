@@ -5,9 +5,6 @@
 //! `IRIS_DNS` 环境变量（`ip`、`ip:port`，逗号分隔）→ Termux `$PREFIX/etc/resolv.conf`
 //! → `/etc/resolv.conf` → 内置公共 DNS。
 //!
-//! `resolve` 尚未接线进 main（Task 7+），dead_code 豁免接线后撤除。
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};

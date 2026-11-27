@@ -142,7 +142,28 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
-        Cmd::Serve { .. } => todo!("Task 7"),
+        Cmd::Serve {
+            bind,
+            port,
+            password,
+        } => {
+            let file_cfg = config::load()?;
+            let cfg = server::ServeConfig {
+                bind,
+                port: port.unwrap_or(file_cfg.serve.port),
+                password: password
+                    .or({
+                        if file_cfg.serve.password.is_empty() {
+                            None
+                        } else {
+                            Some(file_cfg.serve.password)
+                        }
+                    })
+                    .ok_or("缺少密码：用 iris keygen --set 或 --password 指定")?,
+            };
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(server::run(cfg))
+        }
         Cmd::Run { .. } => todo!("Task 11"),
         Cmd::Shell { .. } => todo!("Task 11"),
         Cmd::Keygen { set } => {
