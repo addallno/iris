@@ -79,8 +79,7 @@ impl TargetAddr {
         }
     }
 
-    /// 目标端口（Task 8 client 接线前仅测试使用，故单独豁免）
-    #[allow(dead_code)]
+    /// 目标端口
     pub fn port(&self) -> u16 {
         match self {
             TargetAddr::Ip(sa) => sa.port(),
