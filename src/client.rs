@@ -102,36 +102,41 @@ fn spawn_loops(
         }
     });
 
-    // 读任务 + 心跳 + 断线后重连
+    // 心跳任务：独立发 Ping，绝不参与读帧的 select!。
+    // 原实现把 read_frame 与 ping.tick() 放进同一 select!：ping 胜出时读帧 future 被取消，
+    // 但它可能已读走长度前缀或部分密文；下一轮 read_frame 会从帧中间重新解释 →
+    // 帧长非法/解密失败 → 误判断线重连。独立任务后读帧 future 结构上不可取消。
+    let ping_inner = inner.clone();
+    tokio::spawn(async move {
+        let mut ping = tokio::time::interval(PING_INTERVAL);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ping.tick().await;
+            // 新世代已拉起自己的心跳任务，本世代退出
+            if ping_inner.generation.load(Ordering::Relaxed) != generation {
+                break;
+            }
+            // 断线重连中无写通道：跳过本轮，不退出（重连后由新世代接手）
+            let Some(tx) = ping_inner.out() else { continue };
+            if tx.send(Frame::Ping { nonce: 0 }).is_err() {
+                break;
+            }
+        }
+    });
+
+    // 读任务 + 断线后重连：read_frame 独占 await，任何时刻只有一个读帧 future 且不被中途丢弃
     let rd_inner = inner.clone();
     tokio::spawn(async move {
         let mut reader = FrameReader::new(keys.s2c);
         let mut rd = rd;
-        let mut ping = tokio::time::interval(PING_INTERVAL);
-        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let result: Result<(), String> = loop {
-            tokio::select! {
-                frame = reader.read_frame(&mut rd) => {
-                    match frame {
-                        Ok(f) => {
-                            if !dispatch(&rd_inner, f) {
-                                break Ok(());
-                            }
-                        }
-                        Err(e) => break Err(format!("读帧: {e}")),
+            match reader.read_frame(&mut rd).await {
+                Ok(f) => {
+                    if !dispatch(&rd_inner, f) {
+                        break Ok(());
                     }
                 }
-                _ = ping.tick() => {
-                    let tx = rd_inner.out_tx.lock().unwrap().clone();
-                    match tx {
-                        Some(t) => {
-                            if t.send(Frame::Ping { nonce: 0 }).is_err() {
-                                break Err("写通道关闭".into());
-                            }
-                        }
-                        None => break Err("无写通道".into()),
-                    }
-                }
+                Err(e) => break Err(format!("读帧: {e}")),
             }
         };
         // 断线：清空所有流（下行发送端随之丢弃，读端得到 EOF）
@@ -328,7 +333,8 @@ impl AsyncWrite for OwnedTunnelStream {
             if let Some(t) = self.inner.out() {
                 let _ = t.send(Frame::Fin { stream_id: self.id });
             }
-            self.inner.streams.lock().unwrap().remove(&self.id);
+            // 半关闭：仅关闭写侧、发 Fin；不移除流表，对端仍可回传 Data。
+            // 流表项保留到收到对端 Fin/Rst（dispatch 中 remove）→ 下行通道关闭 → 读端 EOF。
         }
         Poll::Ready(Ok(()))
     }
@@ -340,7 +346,7 @@ impl Drop for OwnedTunnelStream {
             if let Some(t) = self.inner.out() {
                 let _ = t.send(Frame::Fin { stream_id: self.id });
             }
-            self.inner.streams.lock().unwrap().remove(&self.id);
+            // 同 poll_shutdown：发 Fin 但不移除流表，避免截断对端半关闭回传
         }
     }
 }
@@ -401,6 +407,26 @@ mod tests {
         addr
     }
 
+    /// 后端服务：读到 EOF（client 半关闭）后才回响应，随后关闭
+    async fn start_reply_on_eof() -> SocketAddr {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = lis.accept().await {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = s.write_all(b"reply-after-fin").await;
+                let _ = s.shutdown().await;
+            }
+        });
+        addr
+    }
+
     /// 起一个真实 iris 服务端（端口 0 由内核分配）
     async fn start_iris(password: &str) -> SocketAddr {
         let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -443,6 +469,28 @@ mod tests {
         assert_eq!(&buf, b"hello-a");
         b.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello-b");
+    }
+
+    /// 半关闭回传：client 写请求后 shutdown（发 Fin），仍须读到 server 回传的响应
+    #[tokio::test]
+    async fn shutdown_then_read_half_closed_response() {
+        let backend = start_reply_on_eof().await;
+        let iris = start_iris("pw").await;
+        let t = connect(&format!("127.0.0.1:{}", iris.port()), "pw")
+            .await
+            .expect("握手应成功");
+        let mut s = t
+            .open_stream(TargetAddr::Ip(backend))
+            .await
+            .expect("流应打开");
+        s.write_all(b"req").await.unwrap();
+        s.shutdown().await.unwrap(); // 发 Fin，写侧关闭；读侧保持
+        let mut buf = [0u8; 15];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+            .await
+            .expect("shutdown 后必须仍能读到半关闭回传，不得超时/截断")
+            .unwrap();
+        assert_eq!(&buf, b"reply-after-fin");
     }
 
     /// 错误密码必须在握手阶段被拒绝
