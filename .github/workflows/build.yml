@@ -45,16 +45,14 @@ jobs:
       - name: 安装 cross（aarch64 交叉）
         if: ${{ matrix.use_cross }}
         uses: taiki-e/install-action@cross
-      - name: 构建
+      - name: 构建（原生 musl）
+        if: ${{ !matrix.use_cross }}
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: /usr/bin/aarch64-linux-musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: /usr/bin/musl-gcc
-        run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: 构建（cross musl）
+        if: ${{ matrix.use_cross }}
+        run: cross build --release --target ${{ matrix.target }}
       - name: 验证 static
         run: |
           BIN=target/${{ matrix.target }}/release/iris
