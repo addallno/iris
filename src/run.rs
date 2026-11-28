@@ -156,6 +156,7 @@ pub async fn cmd_run(server: String, password: String, cmd: Vec<String>) -> Resu
     let err = child_cmd.exec(); // 不返回，除非失败
                                 // exec 失败时本进程仍在，PDEATHSIG 不会触发，主动回收刚起的 __entry
     let _ = entry_child.kill();
+    let _ = entry_child.wait(); // 回收僵尸，避免 kill 后子进程残留
     Err(format!("exec {} 失败: {err}", cmd[0]))
 }
 
@@ -207,20 +208,26 @@ fn write_preload_so() -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// 构造 shell 交互包装命令：与 run 共用 entry+exec 路径（shell -c '...'）。
+///
+/// 提示符前缀用两套机制以兼容不同 shell：
+/// - `PS1` 直设：sh/dash 系不重置 PS1，直接生效；
+/// - `PROMPT_COMMAND`：bash 的 .bashrc 会覆盖 PS1，故在首次显示提示符时前置并自卸载。
+///   注意：zsh 不认 PROMPT_COMMAND（用 precmd），其提示符前缀需另行适配。
+fn shell_exec_cmd(shell: &str) -> Vec<String> {
+    vec![
+        shell.to_string(),
+        "-c".into(),
+        format!(
+            "export PS1='[iris] $ '; export PROMPT_COMMAND='PS1=\"[iris] $PS1\"; unset PROMPT_COMMAND'; exec {shell} -i"
+        ),
+    ]
+}
+
 /// iris shell：开交互 shell，提示符带 [iris] 前缀，其余环境与 run 相同。
 pub async fn cmd_shell(server: String, password: String) -> Result<(), String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    // 与 run 共用 entry+exec 路径：包装为 sh -c 'PS1=...; exec shell'
-    cmd_run(
-        server,
-        password,
-        vec![
-            shell.clone(),
-            "-c".into(),
-            format!("PS1='[iris] '; exec {shell} -i"),
-        ],
-    )
-    .await
+    cmd_run(server, password, shell_exec_cmd(&shell)).await
 }
 
 #[cfg(test)]
@@ -285,5 +292,40 @@ mod tests {
 
         assert_eq!(write_preload_so().unwrap(), p, "重复调用应返回同一路径");
         assert_eq!(std::fs::read(&path).unwrap(), PRELOAD_SO, "内容应幂等");
+    }
+
+    /// 起交互 shell、喂 `echo "PS1=<$PS1>"`，断言提示符含 [iris] 前缀。
+    fn assert_shell_prompt_has_iris(shell: &str) {
+        let cmd = shell_exec_cmd(shell);
+        let mut child = std::process::Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("启动 {shell} 失败: {e}"));
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"echo \"PS1=<$PS1>\"\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("[iris]"),
+            "{shell} 提示符应含 [iris]，实得: {stdout}"
+        );
+    }
+
+    #[test]
+    fn shell_prompt_has_iris_prefix_bash() {
+        assert_shell_prompt_has_iris("/bin/bash");
+    }
+
+    #[test]
+    fn shell_prompt_has_iris_prefix_sh() {
+        assert_shell_prompt_has_iris("/bin/sh");
     }
 }
