@@ -15,6 +15,14 @@ fn version_prints_semver_on_stdout() {
 }
 
 #[test]
+fn preload_so_embedded_is_elf_shared() {
+    let so = iris::run::PRELOAD_SO;
+    assert!(so.len() > 1000, ".so 不应是空文件");
+    assert_eq!(&so[..4], b"\x7fELF", "应为 ELF");
+    assert_eq!(so[16], 3, "e_type=ET_DYN(3) 共享库");
+}
+
+#[test]
 fn top_help_lists_all_m1_subcommands() {
     let out = Command::new(env!("CARGO_BIN_EXE_iris"))
         .arg("--help")
