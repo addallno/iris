@@ -23,6 +23,17 @@ fn preload_so_embedded_is_elf_shared() {
 }
 
 #[test]
+fn run_without_cmd_errors() {
+    let out = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .args(["run"])
+        .output()
+        .expect("运行 iris run");
+    assert!(!out.status.success(), "缺命令应失败退出");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("缺少要执行的命令"), "得到: {err}");
+}
+
+#[test]
 fn top_help_lists_all_m1_subcommands() {
     let out = Command::new(env!("CARGO_BIN_EXE_iris"))
         .arg("--help")

@@ -1,6 +1,4 @@
 //! client Tunnel：单连接多路复用，PING 心跳，断线指数退避重连。
-//! Task 11 接入 run/shell 前本模块整体不可达，故模块级豁免，接线后撤除。
-#![allow(dead_code)]
 
 use crate::proto::addr::TargetAddr;
 use crate::proto::frame::{Frame, FrameReader, FrameWriter};
@@ -47,7 +45,9 @@ pub struct OwnedTunnelStream {
     closed: bool,
 }
 
-/// 计划正文使用的别名，与 `OwnedTunnelStream` 是同一类型
+/// 计划正文使用的别名，与 `OwnedTunnelStream` 是同一类型。
+/// lib 对外兼容用；bin 私有模块内无引用，故仅此别名局部豁免。
+#[allow(dead_code)]
 pub type TunnelStream = OwnedTunnelStream;
 
 /// 连接服务端并进入读写循环（后台任务）

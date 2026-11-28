@@ -164,8 +164,24 @@ fn run(cli: Cli) -> Result<(), String> {
             let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
             rt.block_on(server::run(cfg))
         }
-        Cmd::Run { .. } => todo!("Task 11"),
-        Cmd::Shell { .. } => todo!("Task 11"),
+        Cmd::Run {
+            server,
+            password,
+            cmd,
+        } => {
+            // 缺命令先报错：不受配置是否齐全影响（与 cmd_run 共用文案）
+            if cmd.is_empty() {
+                return Err(run::MISSING_CMD_MSG.into());
+            }
+            let (server, password) = resolve_client_cfg(server, password)?;
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(run::cmd_run(server, password, cmd))
+        }
+        Cmd::Shell { server, password } => {
+            let (server, password) = resolve_client_cfg(server, password)?;
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(run::cmd_shell(server, password))
+        }
         Cmd::Keygen { set } => {
             let pw = config::gen_password();
             if set {
@@ -199,8 +215,28 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("iris {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Cmd::Entry { .. } => todo!("Task 11"),
+        Cmd::Entry { server, password } => {
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(run::cmd_entry(server, password))
+        }
     }
+}
+
+/// Run/Shell 的服务端与密码：命令行优先，缺省取配置 client 段（与 serve 同款回退）。
+fn resolve_client_cfg(
+    server: Option<String>,
+    password: Option<String>,
+) -> Result<(String, String), String> {
+    let cfg = config::load()?;
+    let cfg_server = (!cfg.client.server.is_empty()).then_some(cfg.client.server);
+    let cfg_password = (!cfg.client.password.is_empty()).then_some(cfg.client.password);
+    let server = server
+        .or(cfg_server)
+        .ok_or("缺少服务端地址：用 --server 或配置 client.server 指定")?;
+    let password = password
+        .or(cfg_password)
+        .ok_or("缺少密码：用 --password 或配置 client.password（iris keygen --set）指定")?;
+    Ok((server, password))
 }
 
 /// 密码打码：空=未设置，≤4 字符全遮，否则保留末 4 字符（按字符不按字节，多字节不 panic）
