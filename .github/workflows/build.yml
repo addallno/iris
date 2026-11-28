@@ -1,0 +1,98 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy -- -D warnings
+      - name: test
+        run: cargo test
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            use_cross: false
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            use_cross: true
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: 安装 musl 工具链（x86_64 原生）
+        if: ${{ !matrix.use_cross }}
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: 安装 cross（aarch64 交叉）
+        if: ${{ matrix.use_cross }}
+        uses: taiki-e/install-action@cross
+      - name: 构建
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: /usr/bin/musl-gcc
+        run: |
+          if [ "${{ matrix.use_cross }}" = "true" ]; then
+            cross build --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+      - name: 验证 static
+        run: |
+          BIN=target/${{ matrix.target }}/release/iris
+          file "$BIN" | tee /tmp/file.out
+          grep -q "statically linked" /tmp/file.out
+          if ldd "$BIN" 2>&1 | grep -q "not a dynamic"; then echo "ldd 确认静态"; else
+            ! ldd "$BIN" 2>&1 | grep -q "=>"
+          fi
+      - name: strip
+        run: |
+          rustup component add llvm-tools-preview
+          LLVM_STRIP=$(find ~/.rustup -name 'llvm-strip' | head -1)
+          "$LLVM_STRIP" -s target/${{ matrix.target }}/release/iris
+      - name: 打包
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/iris dist/iris-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iris-${{ matrix.arch }}
+          path: dist
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: gzip
+        run: gzip -k -9 dist/iris-* && ls -la dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/iris-x86_64
+            dist/iris-x86_64.gz
+            dist/iris-aarch64
+            dist/iris-aarch64.gz
