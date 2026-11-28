@@ -20,6 +20,19 @@ fn preload_so_embedded_is_elf_shared() {
     assert!(so.len() > 1000, ".so 不应是空文件");
     assert_eq!(&so[..4], b"\x7fELF", "应为 ELF");
     assert_eq!(so[16], 3, "e_type=ET_DYN(3) 共享库");
+    // ELF64 小端：e_machine @18（u16 小端序）；x86_64=0x3E，aarch64=0xB7
+    let e_machine = u16::from_le_bytes([so[18], so[19]]);
+    let expect = if cfg!(target_arch = "x86_64") {
+        0x3E
+    } else if cfg!(target_arch = "aarch64") {
+        0xB7
+    } else {
+        panic!("未知目标架构")
+    };
+    assert_eq!(
+        e_machine, expect,
+        "preload .so 的 e_machine 应与目标架构一致"
+    );
 }
 
 #[test]
