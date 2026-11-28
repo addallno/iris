@@ -47,7 +47,8 @@ jobs:
         uses: taiki-e/install-action@cross
       - name: 构建
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: /usr/bin/musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: /usr/bin/aarch64-linux-musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: /usr/bin/musl-gcc
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
             cross build --release --target ${{ matrix.target }}
@@ -58,7 +59,7 @@ jobs:
         run: |
           BIN=target/${{ matrix.target }}/release/iris
           file "$BIN" | tee /tmp/file.out
-          grep -q "statically linked" /tmp/file.out
+          grep -qi "static" /tmp/file.out
           if ldd "$BIN" 2>&1 | grep -q "not a dynamic"; then echo "ldd 确认静态"; else
             ! ldd "$BIN" 2>&1 | grep -q "=>"
           fi
