@@ -64,21 +64,35 @@ static ssize_t read_n(int fd, void *buf, size_t n) {
     return (ssize_t)got;
 }
 
+/* 真实符号解析：dlsym 可能返回 NULL（符号不可解析），此时必须降级为错误，
+   绝不能直接调用 NULL 函数指针 —— 那会以 `Segmentation fault at address 0x0` 崩掉宿主进程。 */
+static int call_real_gai(const char *node, const char *service,
+                         const struct addrinfo *hints, struct addrinfo **res) {
+    static int (*real)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
+    if (!real) real = (void *)dlsym(RTLD_NEXT, "getaddrinfo");
+    if (!real) return EAI_SYSTEM;
+    return real(node, service, hints, res);
+}
+
+static int call_real_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    static int (*real)(int, const struct sockaddr *, socklen_t) = NULL;
+    if (!real) real = (void *)dlsym(RTLD_NEXT, "connect");
+    if (!real) { errno = ENOSYS; return -1; }
+    return real(fd, addr, len);
+}
+
 int getaddrinfo(const char *node, const char *service,
                 const struct addrinfo *hints, struct addrinfo **res) {
-    static int (*real_gai)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
-    if (!real_gai) real_gai = dlsym(RTLD_NEXT, "getaddrinfo");
-
     /* 仅劫持域名 + IPv4 路径；IPv6/IP 字面量原样 */
-    if (!node || !hints) return real_gai(node, service, hints, res);
+    if (!node || !hints) return call_real_gai(node, service, hints, res);
     int fam = hints->ai_family;
-    if (!(fam == AF_INET || fam == AF_UNSPEC)) return real_gai(node, service, hints, res);
+    if (!(fam == AF_INET || fam == AF_UNSPEC)) return call_real_gai(node, service, hints, res);
     struct in_addr tmp;
-    if (inet_pton(AF_INET, node, &tmp) == 1) return real_gai(node, service, hints, res); /* 字面量 */
-    if (strchr(node, ':')) return real_gai(node, service, hints, res);                   /* 字面量 v6 */
+    if (inet_pton(AF_INET, node, &tmp) == 1) return call_real_gai(node, service, hints, res); /* 字面量 */
+    if (strchr(node, ':')) return call_real_gai(node, service, hints, res);                   /* 字面量 v6 */
 
     uint32_t ip = alloc_fake(node);
-    if (ip == 0) return real_gai(node, service, hints, res);
+    if (ip == 0) return call_real_gai(node, service, hints, res);
 
     struct addrinfo *ai = calloc(1, sizeof(struct addrinfo));
     if (!ai) return EAI_MEMORY;
@@ -143,21 +157,19 @@ static int socks5_via_entry(int fd, const char *host, uint16_t port) {
 }
 
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {
-    static int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
-    if (!real_connect) real_connect = dlsym(RTLD_NEXT, "connect");
-    if (!addr || addr->sa_family != AF_INET) return real_connect(fd, addr, len);
+    if (!addr || addr->sa_family != AF_INET) return call_real_connect(fd, addr, len);
 
     const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
     uint32_t ip = ntohl(sin->sin_addr.s_addr);
-    if (!is_fake(ip)) return real_connect(fd, addr, len);
+    if (!is_fake(ip)) return call_real_connect(fd, addr, len);
 
     const char *host = lookup_host(ip);
-    if (!host) return real_connect(fd, addr, len); /* 无记录：走原生（会失败） */
+    if (!host) return call_real_connect(fd, addr, len); /* 无记录：走原生（会失败） */
     if (getenv("IRIS_ENTRY")) {
         if (socks5_via_entry(fd, host, ntohs(sin->sin_port)) == 0) return 0;
         /* 握手失败 → fallthrough 报错 */
         errno = ECONNREFUSED;
         return -1;
     }
-    return real_connect(fd, addr, len);
+    return call_real_connect(fd, addr, len);
 }
