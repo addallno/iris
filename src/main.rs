@@ -19,6 +19,37 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// config 子命令
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// 查看配置项，缺省显示用法说明
+    Get {
+        /// 配置键，如 client.server
+        key: Option<String>,
+        /// 列出全部键值
+        #[arg(short = 'a', long = "all")]
+        all: bool,
+    },
+    /// 设置配置项
+    Set {
+        /// 配置键，如 serve.port
+        key: String,
+        /// 新值
+        value: String,
+    },
+    /// 恢复配置项默认值
+    Unset {
+        /// 配置键，如 client.password
+        key: String,
+    },
+    /// 生成默认配置文件
+    Init {
+        /// 覆盖已存在的配置文件
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// 启动服务端：单端口自适应加密 / SOCKS5 / HTTP 入口
@@ -60,8 +91,11 @@ enum Cmd {
         #[arg(long)]
         set: bool,
     },
-    /// 显示配置路径与内容，密码打码
-    Config,
+    /// 查看或修改配置
+    Config {
+        #[command(subcommand)]
+        cmd: Option<ConfigCmd>,
+    },
     /// 显示版本
     Version,
     /// 内部命令：run/shell 的入口子进程，本地 SOCKS 入口，勿直接调用
@@ -142,12 +176,14 @@ fn main() {
 }
 
 /// 子命令 help 本地化：禁用 clap 自动生成的英文 `-h, --help` 行，改用中文 help 文案；
-/// 统一段标题，避免 clap 默认英文 "Options"/"Arguments" 泄漏。
+/// 统一段标题，避免 clap 默认英文 "Options"/"Arguments" 泄漏。递归应用到嵌套子命令。
 fn localize_sub_help(cmd: clap::Command) -> clap::Command {
-    cmd.mut_subcommands(|sub| {
+    fn localize_one(sub: clap::Command) -> clap::Command {
         let sub = sub
             .disable_help_flag(true)
+            .disable_help_subcommand(true)
             .help_template("{about-with-newline}\nUsage: {usage}\n\n{all-args}")
+            .subcommand_help_heading("子命令")
             .arg(
                 clap::Arg::new("help")
                     .short('h')
@@ -155,9 +191,10 @@ fn localize_sub_help(cmd: clap::Command) -> clap::Command {
                     .action(clap::ArgAction::Help)
                     .help("查看帮助"),
             );
-        // clap 默认段标题为 Options/Arguments，统一改为中文
-        sub.mut_args(|arg| arg.help_heading("选项"))
-    })
+        let sub = sub.mut_args(|arg| arg.help_heading("选项"));
+        sub.mut_subcommands(localize_one)
+    }
+    cmd.mut_subcommands(localize_one)
 }
 
 /// 内置监听地址默认：配置缺省 / CLI 都未给时的回落值
@@ -230,22 +267,82 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{pw}");
             Ok(())
         }
-        Cmd::Config => {
+        Cmd::Config { cmd } => {
             let path = config::config_path();
-            let cfg = config::load()?;
-            eprintln!("  路径 {}", path.display());
-            eprintln!(
-                "  [client] server={} password={}",
-                cfg.client.server,
-                mask_pw(&cfg.client.password)
-            );
-            eprintln!(
-                "  [serve]  bind={} port={} password={}",
-                cfg.serve.bind,
-                cfg.serve.port,
-                mask_pw(&cfg.serve.password)
-            );
-            Ok(())
+            match cmd {
+                None => {
+                    let cfg = config::load()?;
+                    eprintln!("  路径 {}", path.display());
+                    eprintln!(
+                        "  [client] server={} password={}",
+                        cfg.client.server,
+                        mask_pw(&cfg.client.password)
+                    );
+                    eprintln!(
+                        "  [serve]  bind={} port={} password={}",
+                        cfg.serve.bind,
+                        cfg.serve.port,
+                        mask_pw(&cfg.serve.password)
+                    );
+                    Ok(())
+                }
+                Some(ConfigCmd::Get { key, all }) => {
+                    let cfg = config::load()?;
+                    if all {
+                        for k in config::KNOWN_KEYS {
+                            let v = config::display_value(&cfg, k)?;
+                            eprintln!("  {k} = {v}");
+                        }
+                        return Ok(());
+                    }
+                    let Some(k) = key else {
+                        util::err("用法: iris config get <key> | iris config get -a");
+                        return Ok(());
+                    };
+                    match config::display_value(&cfg, &k) {
+                        Ok(v) => {
+                            eprintln!("  {k} = {v}");
+                            Ok(())
+                        }
+                        Err(e) => {
+                            util::err(&e);
+                            Ok(())
+                        }
+                    }
+                }
+                Some(ConfigCmd::Set { key, value }) => {
+                    let mut cfg = config::load()?;
+                    if let Err(e) = config::set_value(&mut cfg, &key, &value) {
+                        util::err(&e);
+                        return Ok(());
+                    }
+                    config::save(&cfg)?;
+                    let shown = if config::is_secret_key(&key) {
+                        config::mask_secret(&value)
+                    } else {
+                        value
+                    };
+                    util::ok(&format!("{key} = {shown}"));
+                    Ok(())
+                }
+                Some(ConfigCmd::Unset { key }) => {
+                    let mut cfg = config::load()?;
+                    if let Err(e) = config::unset_value(&mut cfg, &key) {
+                        util::err(&e);
+                        return Ok(());
+                    }
+                    config::save(&cfg)?;
+                    util::ok(&format!("{key} 已恢复默认值"));
+                    Ok(())
+                }
+                Some(ConfigCmd::Init { force }) => {
+                    match config::init_at(&path, force)? {
+                        true => util::ok(&format!("已生成 {}", path.display())),
+                        false => eprintln!("  已存在，未覆盖，用 --force 强制重建"),
+                    }
+                    Ok(())
+                }
+            }
         }
         Cmd::Version => {
             println!("iris {}", env!("CARGO_PKG_VERSION"));
