@@ -47,10 +47,148 @@ pub fn emit_line(s: &str) {
 
 /// 成功收据：`  ok <msg>`
 pub fn ok(msg: &str) {
-    eprintln!("  ok {msg}");
+    emit("  ok", msg);
 }
 
 /// 失败收据：`  err <msg>`
 pub fn err(msg: &str) {
-    eprintln!("  err {msg}");
+    emit("  err", msg);
+}
+
+/// 日志输出目标：屏幕 stderr 和/或文件
+struct Logger {
+    /// 是否写 stderr；`-D` 后台运行时为 false
+    to_stderr: bool,
+    /// `-l` 指定的日志文件
+    file: Option<std::sync::Mutex<std::fs::File>>,
+}
+
+static LOGGER: std::sync::OnceLock<Logger> = std::sync::OnceLock::new();
+
+/// 初始化日志输出，须在任何 `ok`/`err` 之前调用
+///
+/// * `to_stderr` — 是否打到屏幕；前台 true，`-D` 后台 false
+/// * `path` — 日志文件，给了则追加写入
+pub fn init_log(to_stderr: bool, path: Option<&std::path::Path>) -> Result<(), String> {
+    let file = match path {
+        Some(p) => {
+            if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("创建日志目录 {}: {e}", dir.display()))?;
+            }
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .map_err(|e| format!("打开日志 {}: {e}", p.display()))?;
+            Some(std::sync::Mutex::new(f))
+        }
+        None => None,
+    };
+    // 已初始化则忽略，避免重复设置报错
+    let _ = LOGGER.set(Logger { to_stderr, file });
+    Ok(())
+}
+
+/// 写一行日志：屏幕保持原格式，文件侧补时间戳便于事后排查
+fn emit(level: &str, msg: &str) {
+    match LOGGER.get() {
+        None => eprintln!("{level} {msg}"),
+        Some(lg) => {
+            if lg.to_stderr {
+                eprintln!("{level} {msg}");
+            }
+            if let Some(f) = &lg.file {
+                log_line(f, level, msg);
+            }
+        }
+    }
+}
+
+/// 写一行到日志文件：`MM-DD HH:MM:SS <level> <msg>`
+fn log_line(f: &std::sync::Mutex<std::fs::File>, level: &str, msg: &str) {
+    let line = format!("{} {level} {msg}\n", timestamp());
+    if let Ok(mut g) = f.lock() {
+        let _ = std::io::Write::write_all(&mut *g, line.as_bytes());
+    }
+}
+
+/// 日志时间戳 `MM-DD HH:MM:SS`（本地时区，走 libc localtime_r）
+#[cfg(unix)]
+fn timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return "-".to_string();
+        }
+        format!(
+            "{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
+#[cfg(not(unix))]
+fn timestamp() -> String {
+    "-".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_line_writes_timestamped_line() {
+        let dir = std::env::temp_dir().join(format!("iris-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.log");
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .unwrap();
+        let m = std::sync::Mutex::new(f);
+        log_line(&m, "  ok", "设备已连接");
+        log_line(&m, "  err", "出站失败");
+        drop(m);
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(s.contains("  ok 设备已连接"), "内容: {s}");
+        assert!(s.contains("  err 出站失败"), "内容: {s}");
+        // 时间戳形如 11-29（MM-DD），跟在行首
+        let first = s.lines().next().unwrap();
+        let ts = first.split_whitespace().next().unwrap();
+        assert_eq!(ts.len(), 5, "时间戳应为 MM-DD: {ts}");
+        assert_eq!(&ts[2..3], "-", "MM-DD 中间应为连字符: {ts}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_log_fails_on_unwritable_path_without_setting_logger() {
+        // /dev/null 是文件，在它下面建目录必然失败
+        let r = init_log(false, Some(std::path::Path::new("/dev/null/iris.log")));
+        assert!(r.is_err(), "不可写路径应报错");
+        assert!(r.unwrap_err().contains("日志"), "错误应指明日志路径问题");
+    }
+
+    #[test]
+    fn timestamp_has_expected_shape() {
+        let t = timestamp();
+        // unix 下 MM-DD HH:MM:SS，非 unix 为 "-"
+        if cfg!(unix) {
+            assert_eq!(t.len(), 14, "时间戳长度: {t}");
+            assert_eq!(&t[2..3], "-", "格式 MM-DD: {t}");
+            assert_eq!(&t[5..6], " ", "日期与时间之间应有空格: {t}");
+            assert_eq!(&t[8..9], ":", "格式 HH:MM:SS: {t}");
+            assert_eq!(&t[11..12], ":", "格式 HH:MM:SS: {t}");
+        }
+    }
 }

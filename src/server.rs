@@ -162,7 +162,7 @@ pub async fn serve_on(
                 let stats = stats.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_conn(sock, peer, &cfg, &bans, &stats).await {
-                        eprintln!("  err {peer}: {e}");
+                        util::err(&format!("{peer}: {e}"));
                     }
                 });
             }
@@ -222,9 +222,18 @@ async fn handle_conn(
         }
     }
     match kind {
-        Kind::Tunnel => serve_tunnel(sock, peer, cfg, bans, stats).await,
-        Kind::Socks5 => serve_socks5(sock, peer, cfg, bans, stats).await,
-        Kind::Http => serve_http(sock, peer, cfg, bans, stats).await,
+        Kind::Tunnel => {
+            util::ok(&format!("{peer} 加密隧道"));
+            serve_tunnel(sock, peer, cfg, bans, stats).await
+        }
+        Kind::Socks5 => {
+            util::ok(&format!("{peer} SOCKS5"));
+            serve_socks5(sock, peer, cfg, bans, stats).await
+        }
+        Kind::Http => {
+            util::ok(&format!("{peer} HTTP"));
+            serve_http(sock, peer, cfg, bans, stats).await
+        }
         Kind::Drop => Err(format!("首字节 {:#04x} 不识别，关闭", head[0])),
     }
 }
@@ -435,7 +444,7 @@ fn spawn_stream(
                 pump_stream(stream_id, target, down_rx, out_tx, stop_rx).await;
             }
             Err(e) => {
-                eprintln!("  err open#{stream_id} {addr:?}: {e}");
+                util::err(&format!("open#{stream_id} {addr:?}: {e}"));
                 let _ = out_tx.send(Frame::Rst { stream_id });
             }
         }

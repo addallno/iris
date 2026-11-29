@@ -91,6 +91,12 @@ enum Cmd {
         /// 认证密码，缺省取配置
         #[arg(long)]
         password: Option<String>,
+        /// 后台运行，日志写入文件
+        #[arg(short = 'D', long = "daemon")]
+        daemon: bool,
+        /// 日志输出位置，前台缺省打屏幕
+        #[arg(short = 'l', long = "log")]
+        log: Option<std::path::PathBuf>,
     },
     /// 客户端接管
     Client {
@@ -568,13 +574,83 @@ fn resolve_serve_bind(cli_bind: Option<String>, file_cfg: &config::Config) -> St
     DEFAULT_BIND.to_string()
 }
 
+/// `-D` 默认日志路径：`$XDG_STATE_HOME/iris/serve.log`，否则 `~/.local/state/iris/serve.log`
+fn default_log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let mut p =
+                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()));
+            p.push(".local/state");
+            p
+        });
+    base.join("iris/serve.log")
+}
+
+/// `-D` 后台运行：重新拉起自身去掉该参数，父进程打印 PID 后退出
+///
+/// 用「重新 spawn」而非 fork，避免在 tokio 运行时里 fork 的一堆坑；
+/// `setsid` 让子进程脱离当前会话，终端关闭不会连带 SIGHUP 杀掉它。
+fn spawn_daemon(
+    bind: &Option<String>,
+    port: &Option<u16>,
+    password: &Option<String>,
+    log: &Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().map_err(|e| format!("获取可执行路径: {e}"))?;
+    let log_path = log.clone().unwrap_or_else(default_log_path);
+    let mut cmd = Command::new(exe);
+    cmd.arg("serve");
+    if let Some(b) = bind {
+        cmd.arg("--bind").arg(b);
+    }
+    if let Some(p) = port {
+        cmd.arg("--port").arg(p.to_string());
+    }
+    if let Some(w) = password {
+        cmd.arg("--password").arg(w);
+    }
+    // 未显式给 -l 也要落文件，否则后台日志无处可去
+    cmd.arg("-l").arg(&log_path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|e| format!("启动后台进程: {e}"))?;
+    util::ok(&format!(
+        "已后台运行 PID {} · 日志 {}",
+        child.id(),
+        log_path.display()
+    ));
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Cmd::Serve {
             bind,
             port,
             password,
+            daemon,
+            log,
         } => {
+            if daemon {
+                // 后台运行：父进程拉起自身后立即退出，日志只能落文件
+                return spawn_daemon(&bind, &port, &password, &log);
+            }
+            // 前台：日志打屏幕，给了 -l 再同时落文件
+            util::init_log(true, log.as_deref())?;
             let file_cfg = config::load()?;
             let cfg = server::ServeConfig {
                 bind: resolve_serve_bind(bind, &file_cfg),
