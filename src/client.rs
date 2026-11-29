@@ -136,6 +136,8 @@ fn spawn_loops(
                         break Ok(());
                     }
                 }
+                // 对端正常关闭：不算断线错误，避免刷 err
+                Err(e) if crate::proto::frame::is_clean_close(&e) => break Ok(()),
                 Err(e) => break Err(format!("读帧: {e}")),
             }
         };

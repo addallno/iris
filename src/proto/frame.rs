@@ -207,7 +207,16 @@ impl FrameReader {
     /// 读一帧；密文超限或解密失败返回错误
     pub async fn read_frame<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> std::io::Result<Frame> {
         let mut len_buf = [0u8; 4];
-        r.read_exact(&mut len_buf).await?;
+        // 先读首字节：0 字节表示对端在帧边界上正常关闭（不是错误），
+        // 与「半截帧」（真异常）区分开 —— 后者 read_exact 会报 early eof。
+        let n = r.read(&mut len_buf[..1]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                CLEAN_EOF,
+            ));
+        }
+        r.read_exact(&mut len_buf[1..]).await?;
         let len = u32::from_be_bytes(len_buf) as usize;
         if !(TAG_LEN..=MAX_FRAME + TAG_LEN).contains(&len) {
             return Err(std::io::Error::new(
@@ -226,6 +235,14 @@ impl FrameReader {
         Frame::from_plaintext(&pt)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
+}
+
+/// 对端在帧边界上干净关闭时的错误文案（与 `early eof` 区分）。
+pub const CLEAN_EOF: &str = "连接关闭";
+
+/// 是否为「对端正常关闭连接」——不应按错误上报。
+pub fn is_clean_close(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::UnexpectedEof && e.to_string().contains(CLEAN_EOF)
 }
 
 #[cfg(test)]

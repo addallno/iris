@@ -324,6 +324,8 @@ async fn serve_tunnel(
     let result: Result<(), String> = loop {
         let frame = match tokio::time::timeout(TUNNEL_IDLE, reader.read_frame(&mut rd_half)).await {
             Err(_) => break Err("90s 无帧，连接判死".into()),
+            // 对端在帧边界上正常关闭：不算错误，不刷 err 行
+            Ok(Err(e)) if crate::proto::frame::is_clean_close(&e) => break Ok(()),
             Ok(Err(e)) => break Err(format!("读帧: {e}")),
             Ok(Ok(f)) => f,
         };

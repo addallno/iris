@@ -391,6 +391,17 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_returns_error_on_garbage_domain() {
+        // 本进程若正被 iris client 接管（LD_PRELOAD fake-ip），getaddrinfo 会把
+        // 任何域名都答成 240.0.0.0/4 的假地址，此时"解析成功"是接管的设计行为
+        // 而非 DNS 能力，断言无意义——跳过（CI 上无接管，仍验证真实行为）。
+        if std::env::var_os("IRIS_ENTRY").is_some()
+            || std::env::var_os("LD_PRELOAD")
+                .map(|v| v.to_string_lossy().contains("iris"))
+                .unwrap_or(false)
+        {
+            eprintln!("跳过：进程处于 iris 接管下，getaddrinfo 已被 fake-ip 劫持");
+            return;
+        }
         // 不存在的域名（带随机后缀）在系统与公共 DNS 均应 NXDOMAIN/失败
         let host = format!("iris-nonexistent-{}.invalid", std::process::id());
         let r = resolve(&host).await;
