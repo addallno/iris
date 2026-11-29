@@ -7,16 +7,44 @@ mod server;
 mod util;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use util::{CYAN, DIM, RST, TITLE};
 
 #[derive(Parser)]
 #[command(
     name = "iris",
     version,
+    disable_help_subcommand = true,
     about = "网络中转代理：把当前网络暴露为 HTTP/SOCKS5 入口，配套 client 接管流量"
 )]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// client 子命令
+#[derive(Subcommand)]
+enum ClientCmd {
+    /// 在子进程环境执行命令，流量经代理
+    Run {
+        /// 服务端地址 host:port，缺省取配置
+        #[arg(long)]
+        server: Option<String>,
+        /// 认证密码，缺省取配置
+        #[arg(long)]
+        password: Option<String>,
+        /// 要执行的命令及其参数，建议用 -- 分隔
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// 打开一个走代理的交互 shell
+    Shell {
+        /// 服务端地址 host:port，缺省取配置
+        #[arg(long)]
+        server: Option<String>,
+        /// 认证密码，缺省取配置
+        #[arg(long)]
+        password: Option<String>,
+    },
 }
 
 /// config 子命令
@@ -64,24 +92,26 @@ enum Cmd {
         #[arg(long)]
         password: Option<String>,
     },
-    /// 在子进程环境执行命令，流量经代理 — LD_PRELOAD 接管
+    /// 客户端接管
+    Client {
+        #[command(subcommand)]
+        cmd: ClientCmd,
+    },
+    /// 旧入口，已归入 client run
+    #[command(hide = true)]
     Run {
-        /// 服务端地址 host:port，缺省取配置
         #[arg(long)]
         server: Option<String>,
-        /// 认证密码，缺省取配置
         #[arg(long)]
         password: Option<String>,
-        /// 要执行的命令及其参数，建议用 -- 分隔
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
-    /// 打开一个走代理的交互 shell
+    /// 旧入口，已归入 client shell
+    #[command(hide = true)]
     Shell {
-        /// 服务端地址 host:port，缺省取配置
         #[arg(long)]
         server: Option<String>,
-        /// 认证密码，缺省取配置
         #[arg(long)]
         password: Option<String>,
     },
@@ -98,6 +128,12 @@ enum Cmd {
     },
     /// 显示版本
     Version,
+    /// 查看帮助
+    Help {
+        /// 子命令路径，如 config get
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        path: Vec<String>,
+    },
     /// 内部命令：run/shell 的入口子进程，本地 SOCKS 入口，勿直接调用
     #[command(name = "__entry", hide = true)]
     Entry {
@@ -108,40 +144,332 @@ enum Cmd {
     },
 }
 
-/// 顶层分组：组名只决定顺序（fqdt render_top_help 先例，不打印组名）
+/// 顶层分组：组名只决定顺序，不打印组名
 const TOP_GROUPS: &[(&str, &[&str])] = &[
     ("服务", &["serve"]),
-    ("接管", &["run", "shell"]),
+    ("接管", &["client"]),
     ("配置", &["keygen", "config"]),
-    ("其他", &["version"]),
+    ("其他", &["version", "help"]),
 ];
 
-/// 手写顶层 help：子命令按分类顺序平铺 + Options
-fn render_top_help() {
-    let cmd = Cli::command();
-    eprintln!("iris — 网络中转代理");
-    eprintln!();
-    eprintln!("  Usage: iris [OPTIONS] <COMMAND>");
-    eprintln!();
-    eprintln!("Subcommands:");
-    for (_, subs) in TOP_GROUPS {
-        for s in *subs {
-            let about = cmd
-                .find_subcommand(s)
-                .and_then(|c| c.get_about())
-                .map(|a| a.to_string())
-                .unwrap_or_default();
-            let first = about.lines().next().unwrap_or("").to_string();
-            eprintln!("  {s:<9} {first}");
+/// help 底部示例段：(命令路径尾名, 示例文本)。恒开。
+const HELP_TAILS: &[(&str, &str)] = &[
+    ("serve", "Examples:\n  iris serve --port 18888\n  iris serve --bind 127.0.0.1 --password <pw>"),
+    ("client", "Examples:\n  iris client run -- curl https://example.com\n  iris client shell"),
+    ("run", "Examples:\n  iris client run -- curl https://example.com\n  iris client run --server 1.2.3.4:18888 -- git clone <repo>"),
+    ("shell", "Examples:\n  iris client shell\n  iris client shell --server 1.2.3.4:18888"),
+    ("config", "Examples:\n  iris config get -a\n  iris config set client.server 1.2.3.4:18888\n  iris config init"),
+    ("get", "Examples:\n  iris config get -a\n  iris config get client.server"),
+    ("set", "Examples:\n  iris config set client.server 1.2.3.4:18888\n  iris config set serve.port 18888"),
+    ("unset", "Examples:\n  iris config unset client.password\n  iris config unset serve.bind"),
+    ("init", "Examples:\n  iris config init\n  iris config init --force"),
+    ("keygen", "Examples:\n  iris keygen\n  iris keygen --set"),
+    ("version", "Examples:\n  iris version"),
+    ("help", "Examples:\n  iris help\n  iris help config get"),
+];
+
+/// flag 左列签名
+fn arg_left(a: &clap::Arg) -> String {
+    use clap::ArgAction;
+    let mut left = String::new();
+    match (a.get_short(), a.get_long()) {
+        (Some(s), Some(l)) => left.push_str(&format!("  -{s}, --{l} ")),
+        (None, Some(l)) => left.push_str(&format!("      --{l} ")),
+        (Some(s), None) => left.push_str(&format!("  -{s} ")),
+        (None, None) => left.push_str("  "),
+    }
+    let takes_val = !matches!(
+        a.get_action(),
+        ArgAction::SetTrue
+            | ArgAction::SetFalse
+            | ArgAction::Count
+            | ArgAction::Help
+            | ArgAction::Version
+    );
+    if takes_val {
+        if let Some(v) = a.get_value_names().and_then(|v| v.first()) {
+            left.push_str(&format!("<{}> ", v));
         }
     }
-    eprintln!();
-    eprintln!("选项:");
-    eprintln!("  -h, --help     查看帮助");
-    eprintln!("  -V, --version  显示版本");
+    left
 }
 
-/// 顶层 help 请求判定：裸调用 / --help / -h / help，且尚未出现子命令
+/// flag 右列说明：首行 + [default: ...]
+fn flag_help_text(a: &clap::Arg) -> String {
+    match a.get_long() {
+        Some("help") => return "查看帮助".to_string(),
+        Some("version") => return "显示版本".to_string(),
+        _ => {}
+    }
+    let help = a
+        .get_help()
+        .or_else(|| a.get_long_help())
+        .map(|h| h.to_string())
+        .unwrap_or_default();
+    let first = help.lines().next().unwrap_or("").trim().to_string();
+    match a.get_default_values().first() {
+        Some(d) if !first.is_empty() => format!("{first} [default: {}]", d.to_string_lossy()),
+        Some(d) => format!("[default: {}]", d.to_string_lossy()),
+        None => first,
+    }
+}
+
+/// 两列对齐输出
+fn emit_rows(rows: &[(String, String)]) {
+    if rows.is_empty() {
+        return;
+    }
+    let width = rows
+        .iter()
+        .map(|(l, _)| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    for (left, help) in rows {
+        util::emit_line(&format!("{left:<width$}{help}"));
+    }
+}
+
+/// Option(s) 段
+fn render_options(cmd: &clap::Command) {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for a in cmd.get_arguments() {
+        if a.is_positional() || a.is_hide_set() {
+            continue;
+        }
+        rows.push((arg_left(a), flag_help_text(a)));
+    }
+    if rows.iter().all(|(l, _)| !l.contains("--help")) {
+        rows.push(("  -h, --help ".to_string(), "查看帮助".to_string()));
+    }
+    util::emit_line(&format!("{TITLE}Option(s):{RST}"));
+    emit_rows(&rows);
+}
+
+/// Arguments 段
+fn render_pos_args(cmd: &clap::Command) {
+    let rows: Vec<(String, String)> = cmd
+        .get_arguments()
+        .filter(|a| a.is_positional() && !a.is_hide_set())
+        .map(|a| {
+            let name = a
+                .get_value_names()
+                .and_then(|v| v.first())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| a.get_id().to_string());
+            let ph = if a.is_required_set() {
+                format!("<{name}> ")
+            } else {
+                format!("[{name}] ")
+            };
+            (format!("  {ph}"), flag_help_text(a))
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    util::emit_line(&format!("{TITLE}Arguments:{RST}"));
+    emit_rows(&rows);
+}
+
+/// Subcommand(s) 段
+fn render_commands(cmd: &clap::Command) {
+    let subs: Vec<&clap::Command> = cmd
+        .get_subcommands()
+        .filter(|s| s.get_name() != "help" && !s.is_hide_set())
+        .collect();
+    if subs.is_empty() {
+        return;
+    }
+    util::emit_line(&format!("{TITLE}Subcommand(s):{RST}"));
+    let width = subs
+        .iter()
+        .map(|s| s.get_name().chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    for s in subs {
+        let about = s.get_about().map(|a| a.to_string()).unwrap_or_default();
+        let first = about.lines().next().unwrap_or("").trim();
+        util::emit_line(&format!("  {:<width$}{first}", s.get_name()));
+    }
+}
+
+/// Usage 行：从 clap usage 提取并规范化
+fn usage_of(cmd: &clap::Command, full: &str) -> String {
+    let u = cmd.clone().render_usage().to_string();
+    let u = u
+        .lines()
+        .find(|l| l.contains("Usage:"))
+        .map(|l| l.trim_start().trim_start_matches("Usage: ").to_string())
+        .unwrap_or_else(|| format!("iris {}", cmd.get_name()));
+    let u = u
+        .replace("[OPTIONS]", "[Option(s)]")
+        .replace("[SUBCOMMANDS]", "[Subcommand(s)]")
+        .replace("<SUBCOMMAND>", "<Subcommand(s)>")
+        .replace("<COMMAND>", "<Subcommand(s)>")
+        .replace("[COMMAND]", "<Subcommand(s)>");
+    let u = if u.starts_with("iris ") {
+        u
+    } else {
+        format!("iris {u}")
+    };
+    let name = format!("iris {} ", cmd.get_name());
+    let rest = match u.strip_prefix(&name) {
+        Some(r) => r.to_string(),
+        None => {
+            // 顶层或名称不匹配时直接替换前缀
+            u.strip_prefix("iris ").unwrap_or(&u).to_string()
+        }
+    };
+    let (mut subs, mut pos, mut opts): (Vec<&str>, Vec<&str>, Vec<&str>) =
+        (Vec::new(), Vec::new(), Vec::new());
+    for t in rest.split_whitespace() {
+        if t.contains("Subcommand") {
+            subs.push(t);
+        } else if t == "[Option(s)]" {
+            opts.push(t);
+        } else {
+            pos.push(t);
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    parts.extend(subs);
+    parts.extend(pos);
+    parts.extend(opts);
+    format!("iris {full} {}", parts.join(" "))
+        .trim_end()
+        .to_string()
+}
+
+/// help 尾部示例：按路径尾名查找
+fn help_tail_text(path: &[String]) -> String {
+    let name = path.last().map(|s| s.as_str()).unwrap_or("");
+    let Some((_, text)) = HELP_TAILS.iter().find(|(n, _)| *n == name) else {
+        return String::new();
+    };
+    text.replace("Examples:", &format!("{TITLE}Examples:{RST}"))
+}
+
+/// 子命令 about 内省（首行）
+fn sub_about(cmd: &clap::Command, name: &str) -> String {
+    let about = cmd
+        .find_subcommand(name)
+        .and_then(|c| c.get_about())
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    let first = about.lines().next().unwrap_or("").trim().to_string();
+    if first.is_empty() && name == "help" {
+        "查看帮助".into()
+    } else {
+        first
+    }
+}
+
+/// 手写顶层 help
+fn render_top_help() {
+    let cmd = Cli::command();
+    util::emit_line(&format!("{CYAN}iris{RST} — 网络中转代理"));
+    util::emit_line("");
+    util::emit_line(&format!(
+        "  {DIM}用法: iris <Subcommand(s)> [Option(s)]{RST}"
+    ));
+    util::emit_line("");
+    util::emit_line(&format!("{TITLE}Subcommand(s):{RST}"));
+    for (_, subs) in TOP_GROUPS {
+        for s in *subs {
+            util::emit_line(&format!("  {s:<9} {}", sub_about(&cmd, s)));
+        }
+    }
+    util::emit_line("");
+    util::emit_line(&format!("{TITLE}Option(s):{RST}"));
+    util::emit_line("  -h, --help     查看帮助");
+    util::emit_line("  -V, --version  显示版本");
+}
+
+/// 自定义子命令 help：任意深度路径
+fn render_sub_help(path: &[String]) {
+    // help 子命令自身
+    if path.len() == 1 && path[0] == "help" {
+        util::emit_line("查看帮助");
+        util::emit_line("");
+        util::emit_line(&format!("{TITLE}Usage:{RST} iris help [subcommands]"));
+        util::emit_line("");
+        util::emit_line(&format!("{TITLE}Arguments:{RST}"));
+        util::emit_line("  [subcommands]   子命令路径，如 config get");
+        util::emit_line("");
+        render_commands(&Cli::command());
+        util::emit_line("");
+        util::emit_line(&format!("{TITLE}Option(s):{RST}"));
+        util::emit_line("  -h, --help   查看帮助");
+        let tail = help_tail_text(path);
+        if !tail.is_empty() {
+            util::emit_line("");
+            for l in tail.lines() {
+                util::emit_line(l);
+            }
+        }
+        return;
+    }
+
+    let mut cmd = Cli::command();
+    for t in path {
+        match cmd.find_subcommand(t) {
+            Some(next) => cmd = next.clone(),
+            None => {
+                util::err(&format!("未知子命令: {}", path.join(" ")));
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let text = match cmd.get_long_about() {
+        Some(l) => l.to_string(),
+        None => cmd
+            .get_about()
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+    };
+    for l in text.lines() {
+        util::emit_line(l);
+    }
+    util::emit_line("");
+
+    let usage = usage_of(&cmd, &path.join(" "));
+    util::emit_line(&format!("{TITLE}Usage:{RST} {usage}"));
+    util::emit_line("");
+
+    let has_pos = cmd
+        .get_arguments()
+        .any(|a| a.is_positional() && !a.is_hide_set());
+    if has_pos {
+        render_pos_args(&cmd);
+        util::emit_line("");
+    }
+    if cmd
+        .get_subcommands()
+        .any(|s| s.get_name() != "help" && !s.is_hide_set())
+    {
+        render_commands(&cmd);
+        util::emit_line("");
+    }
+    render_options(&cmd);
+
+    let tail = help_tail_text(path);
+    if !tail.is_empty() {
+        util::emit_line("");
+        for l in tail.lines() {
+            util::emit_line(l);
+        }
+    }
+}
+
+/// 顶层 help 请求判定
 fn top_help_requested(args: &[String]) -> bool {
     if args.is_empty() {
         return true;
@@ -161,10 +489,40 @@ fn top_help_requested(args: &[String]) -> bool {
     false
 }
 
+/// 子命令 help 请求：`<path...> --help|-h` 或 `help <path...>`
+fn sub_help_requested(args: &[String]) -> Option<Vec<String>> {
+    let toks: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    if toks.len() == 2 && toks[0] == "help" && (toks[1] == "-h" || toks[1] == "--help") {
+        return Some(vec!["help".to_string()]);
+    }
+    let path: &[&str] = if toks.first() == Some(&"help") {
+        &toks[1..]
+    } else {
+        match toks.last() {
+            Some(&"--help") | Some(&"-h") => &toks[..toks.len() - 1],
+            _ => return None,
+        }
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let mut cur = Cli::command();
+    for t in path {
+        let next = cur.find_subcommand(t)?;
+        cur = next.clone();
+    }
+    Some(path.iter().map(|s| s.to_string()).collect())
+}
+
 fn main() {
+    util::init_color();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if top_help_requested(&args) {
         render_top_help();
+        return;
+    }
+    if let Some(path) = sub_help_requested(&args) {
+        render_sub_help(&path);
         return;
     }
     let cmd = localize_sub_help(Cli::command());
@@ -175,15 +533,14 @@ fn main() {
     }
 }
 
-/// 子命令 help 本地化：禁用 clap 自动生成的英文 `-h, --help` 行，改用中文 help 文案；
-/// 统一段标题，避免 clap 默认英文 "Options"/"Arguments" 泄漏。递归应用到嵌套子命令。
+/// 子命令 help 本地化：clap fallback 使用英文段标题
 fn localize_sub_help(cmd: clap::Command) -> clap::Command {
     fn localize_one(sub: clap::Command) -> clap::Command {
         let sub = sub
             .disable_help_flag(true)
             .disable_help_subcommand(true)
             .help_template("{about-with-newline}\nUsage: {usage}\n\n{all-args}")
-            .subcommand_help_heading("子命令")
+            .subcommand_help_heading("Subcommand(s)")
             .arg(
                 clap::Arg::new("help")
                     .short('h')
@@ -191,17 +548,16 @@ fn localize_sub_help(cmd: clap::Command) -> clap::Command {
                     .action(clap::ArgAction::Help)
                     .help("查看帮助"),
             );
-        let sub = sub.mut_args(|arg| arg.help_heading("选项"));
+        let sub = sub.mut_args(|arg| arg.help_heading("Option(s)"));
         sub.mut_subcommands(localize_one)
     }
     cmd.mut_subcommands(localize_one)
 }
 
-/// 内置监听地址默认：配置缺省 / CLI 都未给时的回落值
+/// 内置监听地址默认
 const DEFAULT_BIND: &str = "0.0.0.0";
 
-/// `--bind` 解析：命令行显式 > 配置文件 > 内置默认 0.0.0.0。
-/// 不给 CLI default_value，保证未传时才回落到配置文件 serve.bind。
+/// `--bind` 解析：命令行显式 > 配置文件 > 内置默认 0.0.0.0
 fn resolve_serve_bind(cli_bind: Option<String>, file_cfg: &config::Config) -> String {
     if let Some(bind) = cli_bind {
         return bind;
@@ -221,7 +577,6 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let file_cfg = config::load()?;
             let cfg = server::ServeConfig {
-                // CLI 显式 > 配置文件 > 内置默认 0.0.0.0
                 bind: resolve_serve_bind(bind, &file_cfg),
                 port: port.unwrap_or(file_cfg.serve.port),
                 password: password
@@ -237,24 +592,17 @@ fn run(cli: Cli) -> Result<(), String> {
             let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
             rt.block_on(server::run(cfg))
         }
+        Cmd::Client { cmd } => run_client(cmd),
         Cmd::Run {
             server,
             password,
             cmd,
-        } => {
-            // 缺命令先报错：不受配置是否齐全影响（与 cmd_run 共用文案）
-            if cmd.is_empty() {
-                return Err(run::MISSING_CMD_MSG.into());
-            }
-            let (server, password) = resolve_client_cfg(server, password)?;
-            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-            rt.block_on(run::cmd_run(server, password, cmd))
-        }
-        Cmd::Shell { server, password } => {
-            let (server, password) = resolve_client_cfg(server, password)?;
-            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-            rt.block_on(run::cmd_shell(server, password))
-        }
+        } => run_client(ClientCmd::Run {
+            server,
+            password,
+            cmd,
+        }),
+        Cmd::Shell { server, password } => run_client(ClientCmd::Shell { server, password }),
         Cmd::Keygen { set } => {
             let pw = config::gen_password();
             if set {
@@ -267,85 +615,17 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{pw}");
             Ok(())
         }
-        Cmd::Config { cmd } => {
-            let path = config::config_path();
-            match cmd {
-                None => {
-                    let cfg = config::load()?;
-                    eprintln!("  路径 {}", path.display());
-                    eprintln!(
-                        "  [client] server={} password={}",
-                        cfg.client.server,
-                        mask_pw(&cfg.client.password)
-                    );
-                    eprintln!(
-                        "  [serve]  bind={} port={} password={}",
-                        cfg.serve.bind,
-                        cfg.serve.port,
-                        mask_pw(&cfg.serve.password)
-                    );
-                    Ok(())
-                }
-                Some(ConfigCmd::Get { key, all }) => {
-                    let cfg = config::load()?;
-                    if all {
-                        for k in config::KNOWN_KEYS {
-                            let v = config::display_value(&cfg, k)?;
-                            eprintln!("  {k} = {v}");
-                        }
-                        return Ok(());
-                    }
-                    let Some(k) = key else {
-                        util::err("用法: iris config get <key> | iris config get -a");
-                        return Ok(());
-                    };
-                    match config::display_value(&cfg, &k) {
-                        Ok(v) => {
-                            eprintln!("  {k} = {v}");
-                            Ok(())
-                        }
-                        Err(e) => {
-                            util::err(&e);
-                            Ok(())
-                        }
-                    }
-                }
-                Some(ConfigCmd::Set { key, value }) => {
-                    let mut cfg = config::load()?;
-                    if let Err(e) = config::set_value(&mut cfg, &key, &value) {
-                        util::err(&e);
-                        return Ok(());
-                    }
-                    config::save(&cfg)?;
-                    let shown = if config::is_secret_key(&key) {
-                        config::mask_secret(&value)
-                    } else {
-                        value
-                    };
-                    util::ok(&format!("{key} = {shown}"));
-                    Ok(())
-                }
-                Some(ConfigCmd::Unset { key }) => {
-                    let mut cfg = config::load()?;
-                    if let Err(e) = config::unset_value(&mut cfg, &key) {
-                        util::err(&e);
-                        return Ok(());
-                    }
-                    config::save(&cfg)?;
-                    util::ok(&format!("{key} 已恢复默认值"));
-                    Ok(())
-                }
-                Some(ConfigCmd::Init { force }) => {
-                    match config::init_at(&path, force)? {
-                        true => util::ok(&format!("已生成 {}", path.display())),
-                        false => eprintln!("  已存在，未覆盖，用 --force 强制重建"),
-                    }
-                    Ok(())
-                }
-            }
-        }
+        Cmd::Config { cmd } => run_config(cmd),
         Cmd::Version => {
             println!("iris {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Cmd::Help { path } => {
+            if path.is_empty() {
+                render_top_help();
+            } else {
+                render_sub_help(&path);
+            }
             Ok(())
         }
         Cmd::Entry { server, password } => {
@@ -355,7 +635,110 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-/// Run/Shell 的服务端与密码：命令行优先，缺省取配置 client 段（与 serve 同款回退）。
+fn run_client(cmd: ClientCmd) -> Result<(), String> {
+    match cmd {
+        ClientCmd::Run {
+            server,
+            password,
+            cmd,
+        } => {
+            if cmd.is_empty() {
+                return Err(run::MISSING_CMD_MSG.into());
+            }
+            let (server, password) = resolve_client_cfg(server, password)?;
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(run::cmd_run(server, password, cmd))
+        }
+        ClientCmd::Shell { server, password } => {
+            let (server, password) = resolve_client_cfg(server, password)?;
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(run::cmd_shell(server, password))
+        }
+    }
+}
+
+fn run_config(cmd: Option<ConfigCmd>) -> Result<(), String> {
+    let path = config::config_path();
+    match cmd {
+        None => {
+            let cfg = config::load()?;
+            eprintln!("  路径 {}", path.display());
+            eprintln!(
+                "  [client] server={} password={}",
+                cfg.client.server,
+                mask_pw(&cfg.client.password)
+            );
+            eprintln!(
+                "  [serve]  bind={} port={} password={}",
+                cfg.serve.bind,
+                cfg.serve.port,
+                mask_pw(&cfg.serve.password)
+            );
+            Ok(())
+        }
+        Some(ConfigCmd::Get { key, all }) => {
+            let cfg = config::load()?;
+            if all {
+                for k in config::KNOWN_KEYS {
+                    let v = config::display_value(&cfg, k)?;
+                    eprintln!("  {k} = {v}");
+                }
+                return Ok(());
+            }
+            let Some(k) = key else {
+                util::err("用法: iris config get <key> | iris config get -a");
+                return Ok(());
+            };
+            match config::display_value(&cfg, &k) {
+                Ok(v) => {
+                    eprintln!("  {k} = {v}");
+                    Ok(())
+                }
+                Err(e) => {
+                    util::err(&e);
+                    Ok(())
+                }
+            }
+        }
+        Some(ConfigCmd::Set { key, value }) => {
+            let mut cfg = config::load()?;
+            if let Err(e) = config::set_value(&mut cfg, &key, &value) {
+                util::err(&e);
+                return Ok(());
+            }
+            config::save(&cfg)?;
+            let shown = if config::is_secret_key(&key) {
+                config::mask_secret(&value)
+            } else {
+                value
+            };
+            util::ok(&format!("{key} = {shown}"));
+            Ok(())
+        }
+        Some(ConfigCmd::Unset { key }) => {
+            let mut cfg = config::load()?;
+            if let Err(e) = config::unset_value(&mut cfg, &key) {
+                util::err(&e);
+                return Ok(());
+            }
+            config::save(&cfg)?;
+            util::ok(&format!("{key} 已恢复默认值"));
+            Ok(())
+        }
+        Some(ConfigCmd::Init { force }) => match config::init_at(&path, force)? {
+            true => {
+                util::ok(&format!("已生成 {}", path.display()));
+                Ok(())
+            }
+            false => {
+                eprintln!("  已存在，未覆盖，用 --force 强制重建");
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Run/Shell 的服务端与密码：命令行优先，缺省取配置 client 段
 fn resolve_client_cfg(
     server: Option<String>,
     password: Option<String>,
@@ -372,7 +755,7 @@ fn resolve_client_cfg(
     Ok((server, password))
 }
 
-/// 密码打码：空=未设置，≤4 字符全遮，否则保留末 4 字符（按字符不按字节，多字节不 panic）
+/// 密码打码：空=未设置，≤4 字符全遮，否则保留末 4 字符
 fn mask_pw(s: &str) -> String {
     if s.is_empty() {
         return "(未设置)".into();
@@ -404,7 +787,6 @@ mod tests {
         assert_eq!(mask_pw("中"), "***");
     }
 
-    /// 构造带指定 serve.bind 的配置（供 --bind 回落链路单测用）
     fn config_with_serve_bind(bind: &str) -> Config {
         Config {
             client: ClientSection::default(),
@@ -416,21 +798,18 @@ mod tests {
         }
     }
 
-    /// CLI 未传 --bind + 配置 bind=127.0.0.1 → 取配置值
     #[test]
     fn bind_falls_back_to_config_when_cli_absent() {
         let cfg = config_with_serve_bind("127.0.0.1");
         assert_eq!(resolve_serve_bind(None, &cfg), "127.0.0.1");
     }
 
-    /// CLI 显式 --bind 须覆盖配置
     #[test]
     fn bind_cli_overrides_config() {
         let cfg = config_with_serve_bind("127.0.0.1");
         assert_eq!(resolve_serve_bind(Some("0.0.0.0".into()), &cfg), "0.0.0.0");
     }
 
-    /// CLI 与配置都未给 → 内置默认 0.0.0.0
     #[test]
     fn bind_defaults_when_both_absent() {
         assert_eq!(resolve_serve_bind(None, &Config::default()), DEFAULT_BIND);
