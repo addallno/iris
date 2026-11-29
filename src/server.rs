@@ -46,6 +46,8 @@ impl Stats {
 
 /// 出站连接超时
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 出站解析预算：与连接预算分开，慢 DNS 不再吃光连接时间
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// 认证失败封禁阈值与时长
 const MAX_FAILS: u8 = 5;
 const BAN_SECS: u64 = 60;
@@ -246,32 +248,38 @@ async fn peek_at_least(sock: &TcpStream, buf: &mut [u8], want: usize) -> Result<
         .map_err(|_| "等待首字节超时".to_string())?
 }
 
-/// 解析目标并连接（域名经 dns::resolve，整体 10s 超时）
+/// 解析目标并连接：DNS 与 TCP 连接各自独立预算，避免慢 DNS 吃光连接时间
 async fn connect_target(addr: &TargetAddr) -> Result<TcpStream, String> {
-    let fut = async {
-        match addr {
-            TargetAddr::Ip(sa) => TcpStream::connect(sa)
+    // 阶段一：解析（域名才需要）
+    let (ips, port) = match addr {
+        TargetAddr::Ip(sa) => (vec![sa.ip()], sa.port()),
+        TargetAddr::Domain(host, port) => {
+            let ips = tokio::time::timeout(DNS_TIMEOUT, dns::resolve(host))
                 .await
-                .map_err(|e| format!("连接 {sa}: {e}")),
-            TargetAddr::Domain(host, port) => {
-                let ips = dns::resolve(host)
-                    .await
-                    .map_err(|e| format!("解析 {host}: {e}"))?;
-                let mut last = String::new();
-                for ip in ips {
-                    let sa = SocketAddr::new(ip, *port);
-                    match TcpStream::connect(sa).await {
-                        Ok(s) => return Ok(s),
-                        Err(e) => last = format!("{sa}: {e}"),
-                    }
-                }
-                Err(format!("连接 {host}:{port} 全部失败: {last}"))
+                .map_err(|_| {
+                    format!("解析 {host} 超时（{DNS_TIMEOUT:?}），系统 DNS 不可用可设 IRIS_DNS")
+                })?
+                .map_err(|e| format!("解析 {host}: {e}"))?
+                .into_iter()
+                .collect::<Vec<_>>();
+            (ips, *port)
+        }
+    };
+    // 阶段二：连接（逐 IP 尝试，整体限时）
+    let fut = async {
+        let mut last = String::new();
+        for ip in ips {
+            let sa = SocketAddr::new(ip, port);
+            match TcpStream::connect(sa).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = format!("{sa}: {e}"),
             }
         }
+        Err(format!("连接 {addr:?} 全部失败: {last}"))
     };
     tokio::time::timeout(CONNECT_TIMEOUT, fut)
         .await
-        .map_err(|_| "出站连接超时".to_string())?
+        .map_err(|_| format!("出站连接超时（{CONNECT_TIMEOUT:?}）: {addr:?}"))?
 }
 
 /// 单条流：下行通道 + 用于取消的 stop 发送端（随表项移除而丢弃）

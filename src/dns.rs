@@ -18,6 +18,11 @@ const DEFAULT_PORT: u16 = 53;
 const BUILTIN_SERVERS: [(&str, u16); 3] =
     [("223.5.5.5", 53), ("114.114.114.114", 53), ("1.1.1.1", 53)];
 const MAX_CNAME_HOPS: usize = 5;
+/// 系统解析限时：坏掉的 resolv.conf 会让 getaddrinfo 卡 20s+（实测 22s），
+/// 必须给 UDP 回退链留时间（实测 26ms）
+const SYSTEM_DNS_TIMEOUT: Duration = Duration::from_secs(3);
+/// 系统解析被判失败后的冷却期：期间直接走 UDP，不再白等 3s
+const SYSTEM_DNS_COOLDOWN: Duration = Duration::from_secs(60);
 
 static QUERY_ID: AtomicU16 = AtomicU16::new(0x1234);
 
@@ -32,14 +37,52 @@ fn shared_cache() -> DnsCache {
         .clone()
 }
 
-/// 解析域名：系统解析优先（成功即短路），失败走缓存 → UDP 回退
+/// 系统解析最近一次失败/超时的时间；成功即清除
+fn system_dns_failed_at() -> &'static Mutex<Option<Instant>> {
+    static T: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(None))
+}
+
+/// 系统解析是否处于冷却期
+fn system_dns_is_cooling_down() -> bool {
+    system_dns_failed_at()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|t| t.elapsed() < SYSTEM_DNS_COOLDOWN)
+        .unwrap_or(false)
+}
+
+/// 记一次系统解析失败（进入冷却）
+fn mark_system_dns_failed() {
+    if let Ok(mut g) = system_dns_failed_at().lock() {
+        *g = Some(Instant::now());
+    }
+}
+
+/// 解析域名：系统解析优先（成功即短路），失败/超时走缓存 → UDP 回退
 pub async fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
     let host = host.trim_end_matches('.').to_string();
-    // 1) 系统解析
-    if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), 0u16)).await {
-        let v: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
-        if !v.is_empty() {
-            return Ok(v);
+    // 1) 系统解析：限时 3s，失败进 60s 冷却（避免每次调用都白等 20s+）
+    if !system_dns_is_cooling_down() {
+        match tokio::time::timeout(
+            SYSTEM_DNS_TIMEOUT,
+            tokio::net::lookup_host((host.as_str(), 0u16)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => {
+                let v: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+                if !v.is_empty() {
+                    if let Ok(mut g) = system_dns_failed_at().lock() {
+                        *g = None;
+                    }
+                    return Ok(v);
+                }
+                mark_system_dns_failed();
+            }
+            // 超时或报错都记冷却：resolv.conf 不可用时别每个域名都重踩
+            Ok(Err(_)) | Err(_) => mark_system_dns_failed(),
         }
     }
     // 2) 缓存
@@ -387,6 +430,35 @@ mod tests {
         assert_eq!(out[1], "1.1.1.1:5353".parse::<SocketAddr>().unwrap());
         // 三项合法（去重后 3 条），非法项被忽略
         assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn system_dns_cooldown_marks_and_clears() {
+        // 标记后应处于冷却（跳过系统解析），清除后恢复
+        mark_system_dns_failed();
+        assert!(system_dns_is_cooling_down(), "标记后应处于冷却期");
+        if let Ok(mut g) = system_dns_failed_at().lock() {
+            *g = None;
+        }
+        assert!(!system_dns_is_cooling_down(), "清除后应退出冷却期");
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_system_dns_during_cooldown() {
+        // 接管下系统解析必"成功"，测不到跳过行为
+        if std::env::var_os("IRIS_ENTRY").is_some() {
+            return;
+        }
+        // 强制冷却：resolve 不得再去等那个要卡 22s 的 getaddrinfo
+        mark_system_dns_failed();
+        let host = format!("iris-nonexistent-{}.invalid", std::process::id());
+        let t = Instant::now();
+        let _ = resolve(&host).await;
+        let el = t.elapsed();
+        assert!(
+            el < Duration::from_secs(9),
+            "冷却期解析耗时 {el:?}，说明仍在等系统 DNS（应直接走 UDP 回退）"
+        );
     }
 
     #[tokio::test]
