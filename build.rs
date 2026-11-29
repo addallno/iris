@@ -36,7 +36,12 @@ fn main() {
         v
     };
 
-    let mut last_err = String::new();
+    // 逐候选校验：每个候选编译成功后立即验架构 + glibc 依赖（.so 须注入宿主 glibc 进程，
+    // musl 产物 DT_NEEDED 是 soname `libc.so`，宿主上是 ASCII linker script，LD_PRELOAD
+    // 即报 invalid ELF header，v0.1.2 踩坑），不合格换下一个；全部失败汇总报错。
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let expected = expected_e_machine(&arch);
+    let mut reasons: Vec<String> = Vec::new();
     let mut chosen = None;
     for cc in &candidates {
         let st = Command::new(cc)
@@ -45,40 +50,47 @@ fn main() {
             .arg(src)
             .status();
         match st {
-            Ok(s) if s.success() => {
-                chosen = Some(cc.clone());
-                break;
-            }
-            Ok(s) => last_err = format!("{cc} 退出码 {s}"),
-            Err(e) => last_err = format!("{cc} 无法执行: {e}"),
+            Ok(s) if s.success() => match validate_so(&so, expected) {
+                Ok(()) => {
+                    chosen = Some(cc.clone());
+                    break;
+                }
+                Err(e) => reasons.push(format!("{cc} 产物不合格：{e}")),
+            },
+            Ok(s) => reasons.push(format!("{cc} 退出码 {s}")),
+            Err(e) => reasons.push(format!("{cc} 无法执行: {e}")),
         }
     }
     if chosen.is_none() {
-        panic!("无法编译 iris_preload.so，尝试过 {candidates:?}，最后错误: {last_err}");
-    }
-
-    // 架构校验（fail-fast）：交叉编译时若编译器候选链误选 host gcc，会把 x86_64 .so 嵌进
-    // 目标架构二进制；编译产物生成后读 ELF header 校验 e_machine，与目标架构期望值不符则 panic。
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let expected = expected_e_machine(&arch);
-    let got = elf_e_machine(&so);
-    if expected != got {
-        let expected_val = expected.unwrap_or(0x0);
-        let got_val = got.unwrap_or(0x0);
         panic!(
-            "iris_preload.so 内嵌架构与目标不符：期望 e_machine=0x{:X}，实际 e_machine=0x{:X}",
-            expected_val, got_val
+            "无法产出合格的 iris_preload.so（要求 NEEDED 含 glibc `libc.so.6` + 目标架构），\
+             请安装 glibc 系交叉编译器（如 gcc-aarch64-linux-gnu）或设置 CC_{target}：\n  {}",
+            reasons.join("\n  ")
         );
     }
+}
 
-    // DT_NEEDED 校验（fail-fast）：musl 编译器产物的动态依赖是 soname `libc.so`，
-    // 宿主 glibc 上该路径是 ASCII linker script，LD_PRELOAD 加载即报 invalid ELF header。
-    // 选对编译器后此检查是回归防线；命中即说明候选链全部退化到了 musl。
-    if let Some(bad) = musl_needed(&so) {
-        panic!(
-            "iris_preload.so 依赖异常：{bad}。preload .so 须注入宿主 glibc 进程，\
-             请安装 glibc 交叉编译器，或设置 CC_{target} 指向 glibc 系 gcc"
-        );
+/// 校验 .so：e_machine 与目标架构一致（仅当架构已知），且 DT_NEEDED 必须含 glibc
+/// `libc.so.6`（排除 musl 产物——其 soname 为 `libc.so`，宿主 glibc 下是无效文本文件）。
+fn validate_so(so: &std::path::Path, expected: Option<u16>) -> Result<(), String> {
+    let got = elf_e_machine(so);
+    if let Some(exp) = expected {
+        if got != Some(exp) {
+            return Err(format!(
+                "e_machine 期望 0x{exp:X}，实际 {:?}",
+                got.map(|g| format!("0x{g:X}"))
+            ));
+        }
+    }
+    match needed_libs(so) {
+        None => Err("无法解析 ELF64/PT_DYNAMIC/DT_NEEDED".into()),
+        Some(list) => {
+            if list.iter().any(|n| n == "libc.so.6") {
+                Ok(())
+            } else {
+                Err(format!("DT_NEEDED={list:?}，缺 glibc `libc.so.6`"))
+            }
+        }
     }
 }
 
@@ -102,12 +114,12 @@ fn elf_e_machine(so: &std::path::Path) -> Option<u16> {
     Some(u16::from_le_bytes([header[18], header[19]]))
 }
 
-/// 检查 .so 的 DT_NEEDED 是否含 musl 的 soname `libc.so`（宿主 glibc 下为无效 ASCII linker
-/// script）。返回 Some(描述) 表示命中。解析 ELF64 program headers → PT_DYNAMIC → dynstr。
-fn musl_needed(so: &std::path::Path) -> Option<String> {
+/// 解析 .so 的 DT_NEEDED 列表（ELF64 program headers → PT_DYNAMIC → dynstr）。
+/// 解析失败返回 None。
+fn needed_libs(so: &std::path::Path) -> Option<Vec<String>> {
     let data = std::fs::read(so).ok()?;
     if data.len() < 64 || data[..4] != [0x7f, b'E', b'L', b'F'] || data[4] != 2 {
-        return None; // 非 ELF64 交给 e_machine 校验报
+        return None; // 非 ELF64
     }
     fn rd_u16(d: &[u8], o: usize) -> Option<u16> {
         Some(u16::from_le_bytes(d.get(o..o + 2)?.try_into().ok()?))
@@ -179,6 +191,7 @@ fn musl_needed(so: &std::path::Path) -> Option<String> {
         i += 16;
     }
     let strtab = v2f(strtab_vaddr)?;
+    let mut names = Vec::new();
     for off in needed_offs {
         let start = strtab + off as usize;
         if start >= data.len() {
@@ -190,9 +203,7 @@ fn musl_needed(so: &std::path::Path) -> Option<String> {
             .map(|p| start + p)
             .unwrap_or(data.len());
         let name = std::str::from_utf8(&data[start..end]).unwrap_or("");
-        if name == "libc.so" {
-            return Some(format!("DT_NEEDED 引用了 musl soname `{name}`"));
-        }
+        names.push(name.to_string());
     }
-    None
+    Some(names)
 }

@@ -1,0 +1,8 @@
+# cross 配置：aarch64 musl 镜像内只有 musl 工具链，而 preload .so 必须是 glibc 产物
+# （LD_PRELOAD 注入宿主 glibc 进程，musl 产物报 invalid ELF header，见 build.rs
+# validate_so），故预装 glibc 交叉编译器，build.rs 候选链校验时会选中它。
+[target.aarch64-unknown-linux-musl]
+pre-build = [
+    "apt-get update",
+    "apt-get install --assume-yes gcc-aarch64-linux-gnu",
+]
