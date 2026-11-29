@@ -182,7 +182,23 @@ async fn spawn_entry(server: &str, password: &str) -> Result<(u16, std::process:
     Ok((port, child))
 }
 
-/// 写内嵌 .so 到 $XDG_RUNTIME_DIR/iris/preload-{arch}.so（0755）。
+/// 内嵌 .so 的内容指纹（16 hex），用作文件名后缀：不同构建各用各的文件，互不覆盖。
+fn content_tag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 写内嵌 .so 到 $XDG_RUNTIME_DIR/iris/preload-{arch}-{tag}.so（0755）。
+///
+/// 两条硬约束（2026-11-29 实测踩坑，曾导致上层进程被 SIGSEGV 杀死）：
+/// 1. **内容寻址文件名**：debug/release 等不同构建各写各的文件，绝不用同一个固定名字互相覆盖；
+/// 2. **原子发布**：先写同目录临时文件再 `rename`。若用 truncate+write 直接覆盖共享文件，
+///    另一个 iris 进程刚派生、正要 exec 的子进程会读到**半截 ELF**，重定位落到零填充区 →
+///    子进程 SIGSEGV（上层 Bun 报 `Segmentation fault at address 0x0`）。
 fn write_preload_so() -> Result<String, String> {
     let base = std::env::var("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
@@ -190,20 +206,27 @@ fn write_preload_so() -> Result<String, String> {
     let dir = base.join("iris");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let arch = std::env::consts::ARCH;
-    let path = dir.join(format!("preload-{arch}.so"));
-    // 已存在且内容一致则跳过写
+    let tag = content_tag(PRELOAD_SO);
+    let path = dir.join(format!("preload-{arch}-{tag}.so"));
+    // 已存在且内容一致则跳过（读是安全的，只有写会伤到别人）
     let need = match std::fs::read(&path) {
         Ok(old) => old.as_slice() != PRELOAD_SO,
         Err(_) => true,
     };
     if need {
-        std::fs::write(&path, PRELOAD_SO).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!(".preload-{arch}-{tag}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, PRELOAD_SO).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
         }
+        // 同目录 rename 原子：读者要么看到旧的完整文件，要么看到新的完整文件
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
     }
     Ok(path.to_string_lossy().into_owned())
 }
@@ -280,9 +303,20 @@ mod tests {
         let path = PathBuf::from(&p);
         assert_eq!(
             path.file_name().unwrap().to_string_lossy(),
-            format!("preload-{}.so", std::env::consts::ARCH)
+            format!(
+                "preload-{}-{}.so",
+                std::env::consts::ARCH,
+                content_tag(PRELOAD_SO)
+            )
         );
         assert_eq!(std::fs::read(&path).unwrap(), PRELOAD_SO);
+        // 原子发布：成功后不应残留临时文件
+        let leftovers = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "不应残留 .tmp 临时文件");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
