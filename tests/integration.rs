@@ -4,7 +4,7 @@
 use base64::Engine;
 use iris::client::Tunnel;
 use iris::proto::addr::TargetAddr;
-use iris::server::{serve_on, ServeConfig};
+use iris::server::{serve_on, ServeConfig, Stats};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,7 +52,7 @@ async fn start_iris(password: &str) -> SocketAddr {
         password: password.into(),
     };
     tokio::spawn(async move {
-        let _ = serve_on(l, cfg).await;
+        let _ = serve_on(l, cfg, std::sync::Arc::new(Stats::default())).await;
     });
     // 给 accept 循环一点启动时间
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -216,4 +216,49 @@ async fn ban_after_5_failures() {
     if let Ok(Ok(_)) = r {
         assert_ne!(b, [0x05, 0x02], "封禁后不应再进入认证");
     }
+}
+
+/// serve 收到 SIGTERM 时应打印退出统计收据
+#[test]
+fn serve_sigterm_prints_exit_stats() {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--password",
+            "pw",
+        ])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("启动 iris serve");
+    // 给服务端启动时间，然后发 SIGTERM
+    std::thread::sleep(Duration::from_millis(500));
+    // 若已提前退出则直接报错
+    if let Ok(Some(status)) = child.try_wait() {
+        let out = child.wait_with_output().unwrap();
+        panic!(
+            "serve 意外退出: {status}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let out = child.wait_with_output().expect("等待 serve 退出");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("监听 127.0.0.1:0 · 隧道/双协议"),
+        "应有启动收据，stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("退出 共"),
+        "SIGTERM 后应打印退出统计，stderr: {stderr}"
+    );
+    assert!(stderr.contains("连接"), "统计应含连接: {stderr}");
 }

@@ -437,7 +437,12 @@ mod tests {
             password: password.into(),
         };
         tokio::spawn(async move {
-            let _ = serve_on(lis, cfg).await;
+            let _ = serve_on(
+                lis,
+                cfg,
+                std::sync::Arc::new(crate::server::Stats::default()),
+            )
+            .await;
         });
         addr
     }

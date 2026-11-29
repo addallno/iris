@@ -52,7 +52,11 @@ client 侧各模式共享 `-s <host:port>` + `-k <密码>`，缺省从 `~/.confi
 ```
 src/
 ├── main.rs       clap 入口 + 分组顶层 help（手写 render_top_help）
-├── proto.rs      协议原子层：握手编解码、帧编解码（纯字节，无 IO）
+├── proto/
+│   ├── mod.rs      协议层 re-export
+│   ├── addr.rs     目标地址 SOCKS5 风格编解码
+│   ├── frame.rs    帧编解码 + AEAD 加解密
+│   └── handshake.rs 握手与会话密钥派生
 ├── server.rs     serve：单端口监听、协议分流、转发
 ├── client.rs     Tunnel 高阶层：拨号、握手、重连、心跳、流管理
 ├── dns.rs        内置 DNS 回退链（搬 ncm-rs dns.rs，环境变量 IRIS_DNS）
@@ -247,14 +251,14 @@ SOCKS5/HTTP 连接不做加密，server 直接用本机网络出站；安全边�
 
 ### M1 中转核心（可用的 VPN 雏形）
 
-- [ ] 项目骨架：clap 子命令 + 分组顶层 help + HELP-DESIGN.md/TUI.md 落地
-- [ ] proto.rs：握手 + 帧编解码 + 单测
-- [ ] server：单端口三协议分流 + 加密路转发 + SOCKS5/HTTP 明文认证
-- [ ] client Tunnel：拨号/心跳/重连/流管理
-- [ ] run/shell：内嵌 .so + fake-ip + 本地 SOCKS 入口 + exec
-- [ ] dns.rs 回退链
-- [ ] keygen / config / version
-- [ ] 集成测试 + 三绿 + CI 双架构
+- [x] 项目骨架：clap 子命令 + 分组顶层 help + HELP-DESIGN.md/TUI.md 落地
+- [x] proto.rs：握手 + 帧编解码 + 单测
+- [x] server：单端口三协议分流 + 加密路转发 + SOCKS5/HTTP 明文认证
+- [x] client Tunnel：拨号/心跳/重连/流管理
+- [x] run/shell：内嵌 .so + fake-ip + 本地 SOCKS 入口 + exec
+- [x] dns.rs 回退链
+- [x] keygen / config / version
+- [x] 集成测试 + 三绿 + CI 双架构
 - **验收证据**：CI 绿；本地 `iris run -- curl https://example.com` 实测出网输出（curl 自身无需任何代理配置）；集成测试通过列表
 
 ### M2 用户态矩阵

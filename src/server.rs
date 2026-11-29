@@ -8,11 +8,41 @@ use crate::util;
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
+
+/// 运行统计：连接数 / 收字节 / 发字节（相对客户端视角）
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub conns: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    pub tx_bytes: AtomicU64,
+}
+
+impl Stats {
+    fn inc_conn(&self) {
+        self.conns.fetch_add(1, Ordering::Relaxed);
+    }
+    fn add_rx(&self, n: u64) {
+        self.rx_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+    fn add_tx(&self, n: u64) {
+        self.tx_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+    /// 格式化退出收据
+    pub fn summary(&self) -> String {
+        format!(
+            "退出 共 {} 连接 / 收 {} B / 发 {} B",
+            self.conns.load(Ordering::Relaxed),
+            self.rx_bytes.load(Ordering::Relaxed),
+            self.tx_bytes.load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// 出站连接超时
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,27 +127,73 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
     let lis = TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("监听 {addr}: {e}"))?;
-    util::ok(&format!("监听 {addr}"));
-    serve_on(lis, cfg).await
+    util::ok(&format!("监听 {addr} · 隧道/双协议"));
+    let stats = Arc::new(Stats::default());
+    serve_on(lis, cfg, stats).await
 }
 
 /// 绑定由调用方完成（测试用端口 0），接受循环与 `run` 相同。
-pub async fn serve_on(listener: TcpListener, cfg: ServeConfig) -> Result<(), String> {
+/// 收到 Ctrl-C / SIGTERM 时打印退出统计并返回。
+pub async fn serve_on(
+    listener: TcpListener,
+    cfg: ServeConfig,
+    stats: Arc<Stats>,
+) -> Result<(), String> {
     let cfg = Arc::new(cfg);
     let bans: Bans = Arc::new(Mutex::new(HashMap::new()));
+    let mut sigterm = sigterm_stream()?;
     loop {
-        let (sock, peer) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("accept: {e}"))?;
-        let cfg = cfg.clone();
-        let bans = bans.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_conn(sock, peer, &cfg, &bans).await {
-                eprintln!("  err {peer}: {e}");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                util::ok(&stats.summary());
+                return Ok(());
             }
-        });
+            _ = recv_sigterm(&mut sigterm) => {
+                util::ok(&stats.summary());
+                return Ok(());
+            }
+            r = listener.accept() => {
+                let (sock, peer) = r.map_err(|e| format!("accept: {e}"))?;
+                stats.inc_conn();
+                let cfg = cfg.clone();
+                let bans = bans.clone();
+                let stats = stats.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_conn(sock, peer, &cfg, &bans, &stats).await {
+                        eprintln!("  err {peer}: {e}");
+                    }
+                });
+            }
+        }
     }
+}
+
+/// SIGTERM 流（unix）；非 unix 返回 None，select 分支永不就绪
+#[cfg(unix)]
+fn sigterm_stream() -> Result<Option<tokio::signal::unix::Signal>, String> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map(Some)
+        .map_err(|e| format!("注册 SIGTERM: {e}"))
+}
+
+#[cfg(not(unix))]
+fn sigterm_stream() -> Result<Option<()>, String> {
+    Ok(None)
+}
+
+#[cfg(unix)]
+async fn recv_sigterm(sig: &mut Option<tokio::signal::unix::Signal>) {
+    match sig {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn recv_sigterm(_sig: &mut Option<()>) {
+    std::future::pending::<()>().await
 }
 
 /// 连接处理：封禁检查 → 窥探首字节 → 分流
@@ -129,6 +205,7 @@ async fn handle_conn(
     peer: SocketAddr,
     cfg: &ServeConfig,
     bans: &Bans,
+    stats: &Arc<Stats>,
 ) -> Result<(), String> {
     if is_banned(&lock(bans), peer.ip()) {
         return Err("IP 已封禁".into());
@@ -143,9 +220,9 @@ async fn handle_conn(
         }
     }
     match kind {
-        Kind::Tunnel => serve_tunnel(sock, peer, cfg, bans).await,
-        Kind::Socks5 => serve_socks5(sock, peer, cfg, bans).await,
-        Kind::Http => serve_http(sock, peer, cfg, bans).await,
+        Kind::Tunnel => serve_tunnel(sock, peer, cfg, bans, stats).await,
+        Kind::Socks5 => serve_socks5(sock, peer, cfg, bans, stats).await,
+        Kind::Http => serve_http(sock, peer, cfg, bans, stats).await,
         Kind::Drop => Err(format!("首字节 {:#04x} 不识别，关闭", head[0])),
     }
 }
@@ -212,6 +289,7 @@ async fn serve_tunnel(
     peer: SocketAddr,
     cfg: &ServeConfig,
     bans: &Bans,
+    stats: &Arc<Stats>,
 ) -> Result<(), String> {
     let keys = match server_handshake(&mut sock, &cfg.password).await {
         Ok(k) => k,
@@ -229,9 +307,13 @@ async fn serve_tunnel(
     // 写侧经 mpsc 汇聚，避免多任务并发写
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Frame>();
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+    let stats_w = stats.clone();
 
     let mut write_task = tokio::spawn(async move {
         while let Some(f) = out_rx.recv().await {
+            if let Frame::Data { payload, .. } = &f {
+                stats_w.add_tx(payload.len() as u64);
+            }
             if writer.write_frame(&mut wr_half, &f).await.is_err() {
                 break;
             }
@@ -272,9 +354,11 @@ async fn serve_tunnel(
                     out_tx.clone(),
                     streams.clone(),
                     stop_rx,
+                    stats.clone(),
                 );
             }
             Frame::Data { stream_id, payload } => {
+                stats.add_rx(payload.len() as u64);
                 let tx = lock(&streams).get(&stream_id).and_then(|s| s.tx.clone());
                 match tx {
                     Some(tx) => {
@@ -329,6 +413,7 @@ fn spawn_stream(
     out_tx: mpsc::UnboundedSender<Frame>,
     streams: Streams,
     stop_rx: watch::Receiver<bool>,
+    _stats: Arc<Stats>,
 ) {
     tokio::spawn(async move {
         match connect_target(&addr).await {
@@ -439,6 +524,7 @@ async fn serve_socks5(
     peer: SocketAddr,
     cfg: &ServeConfig,
     bans: &Bans,
+    stats: &Arc<Stats>,
 ) -> Result<(), String> {
     // greeting: VER NMETHODS METHODS...
     let mut hdr = [0u8; 2];
@@ -546,7 +632,7 @@ async fn serve_socks5(
         }
     };
     socks5_reply(&mut sock, 0x00).await?;
-    relay(sock, target_stream).await
+    relay(sock, target_stream, stats).await
 }
 
 /// HTTP CONNECT 明文路（Proxy-Authorization: Basic）
@@ -555,6 +641,7 @@ async fn serve_http(
     peer: SocketAddr,
     cfg: &ServeConfig,
     bans: &Bans,
+    stats: &Arc<Stats>,
 ) -> Result<(), String> {
     // 逐字节读到 CRLFCRLF，避免多读客户端紧随其后的 TLS ClientHello
     let mut head = Vec::with_capacity(1024);
@@ -646,7 +733,7 @@ async fn serve_http(
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .map_err(|e| format!("写 200: {e}"))?;
-    relay(sock, target_stream).await
+    relay(sock, target_stream, stats).await
 }
 
 /// 拆 host:port，支持 [v6]:port
@@ -674,16 +761,22 @@ fn check_target_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 双向中继
-async fn relay(a: TcpStream, b: TcpStream) -> Result<(), String> {
+/// 双向中继：a=客户端，b=目标；up=a→b 计入 rx，down=b→a 计入 tx
+async fn relay(a: TcpStream, b: TcpStream, stats: &Arc<Stats>) -> Result<(), String> {
     let (mut ar, mut aw) = a.into_split();
     let (mut br, mut bw) = b.into_split();
-    let up = async {
-        let _ = tokio::io::copy(&mut ar, &mut bw).await;
+    let stats_up = stats.clone();
+    let stats_down = stats.clone();
+    let up = async move {
+        if let Ok(n) = tokio::io::copy(&mut ar, &mut bw).await {
+            stats_up.add_rx(n);
+        }
         let _ = bw.shutdown().await;
     };
-    let down = async {
-        let _ = tokio::io::copy(&mut br, &mut aw).await;
+    let down = async move {
+        if let Ok(n) = tokio::io::copy(&mut br, &mut aw).await {
+            stats_down.add_tx(n);
+        }
         let _ = aw.shutdown().await;
     };
     tokio::join!(up, down);
@@ -821,7 +914,7 @@ mod tests {
             password: password.into(),
         };
         tokio::spawn(async move {
-            let _ = serve_on(lis, cfg).await;
+            let _ = serve_on(lis, cfg, Arc::new(Stats::default())).await;
         });
         addr
     }
@@ -890,5 +983,89 @@ mod tests {
         let mut sock = TcpStream::connect(iris).await.unwrap();
         let r = client_handshake(&mut sock, "wrong").await;
         assert!(r.is_err(), "错误密码必须握手失败");
+    }
+
+    /// 退出统计：summary 格式正确，连接与字节计数递增
+    #[tokio::test]
+    async fn stats_count_connections_and_bytes() {
+        use crate::proto::handshake::client_handshake;
+        let echo = start_echo().await;
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let cfg = ServeConfig {
+            bind: "127.0.0.1".into(),
+            port: addr.port(),
+            password: "pw".into(),
+        };
+        let stats = Arc::new(Stats::default());
+        let stats_srv = stats.clone();
+        tokio::spawn(async move {
+            let _ = serve_on(lis, cfg, stats_srv).await;
+        });
+
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let keys = client_handshake(&mut sock, "pw").await.unwrap();
+        let (mut rd, mut wr) = sock.into_split();
+        let mut writer = FrameWriter::new(keys.c2s);
+        let mut reader = FrameReader::new(keys.s2c);
+        writer
+            .write_frame(
+                &mut wr,
+                &Frame::Open {
+                    stream_id: 1,
+                    addr: TargetAddr::Ip(echo),
+                },
+            )
+            .await
+            .unwrap();
+        writer
+            .write_frame(
+                &mut wr,
+                &Frame::Data {
+                    stream_id: 1,
+                    payload: b"stats-payload".to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match reader.read_frame(&mut rd).await.unwrap() {
+                    Frame::Data {
+                        stream_id: 1,
+                        payload,
+                    } => return payload,
+                    Frame::Ping { nonce } => {
+                        writer
+                            .write_frame(&mut wr, &Frame::Pong { nonce })
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("应收到回显");
+
+        // 给服务端一点时间更新计数
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            stats.conns.load(Ordering::Relaxed) >= 1,
+            "应至少记录 1 条连接"
+        );
+        assert!(
+            stats.rx_bytes.load(Ordering::Relaxed) >= 13,
+            "应记录客户端发来的字节"
+        );
+        assert!(
+            stats.tx_bytes.load(Ordering::Relaxed) >= 13,
+            "应记录发给客户端的字节"
+        );
+        let s = stats.summary();
+        assert!(s.contains("退出 共"), "summary 应含退出统计: {s}");
+        assert!(s.contains("连接"), "summary 应含连接: {s}");
+        assert!(s.contains("收"), "summary 应含收: {s}");
+        assert!(s.contains("发"), "summary 应含发: {s}");
     }
 }

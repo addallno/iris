@@ -6,7 +6,7 @@ mod run;
 mod server;
 mod util;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
@@ -23,9 +23,9 @@ struct Cli {
 enum Cmd {
     /// 启动服务端：单端口自适应加密 / SOCKS5 / HTTP 入口
     Serve {
-        /// 监听地址
-        #[arg(long, default_value = "0.0.0.0")]
-        bind: String,
+        /// 监听地址，缺省取配置，否则 0.0.0.0
+        #[arg(long)]
+        bind: Option<String>,
         /// 监听端口，缺省取配置，否则 18888
         #[arg(long)]
         port: Option<u16>,
@@ -102,7 +102,7 @@ fn render_top_help() {
         }
     }
     eprintln!();
-    eprintln!("Options:");
+    eprintln!("选项:");
     eprintln!("  -h, --help     查看帮助");
     eprintln!("  -V, --version  显示版本");
 }
@@ -133,11 +133,46 @@ fn main() {
         render_top_help();
         return;
     }
-    let cli = Cli::parse();
+    let cmd = localize_sub_help(Cli::command());
+    let cli = Cli::from_arg_matches(&cmd.get_matches()).unwrap_or_else(|e| e.exit());
     if let Err(e) = run(cli) {
         util::err(&e);
         std::process::exit(1);
     }
+}
+
+/// 子命令 help 本地化：禁用 clap 自动生成的英文 `-h, --help` 行，改用中文 help 文案；
+/// 统一段标题，避免 clap 默认英文 "Options"/"Arguments" 泄漏。
+fn localize_sub_help(cmd: clap::Command) -> clap::Command {
+    cmd.mut_subcommands(|sub| {
+        let sub = sub
+            .disable_help_flag(true)
+            .help_template("{about-with-newline}\nUsage: {usage}\n\n{all-args}")
+            .arg(
+                clap::Arg::new("help")
+                    .short('h')
+                    .long("help")
+                    .action(clap::ArgAction::Help)
+                    .help("查看帮助"),
+            );
+        // clap 默认段标题为 Options/Arguments，统一改为中文
+        sub.mut_args(|arg| arg.help_heading("选项"))
+    })
+}
+
+/// 内置监听地址默认：配置缺省 / CLI 都未给时的回落值
+const DEFAULT_BIND: &str = "0.0.0.0";
+
+/// `--bind` 解析：命令行显式 > 配置文件 > 内置默认 0.0.0.0。
+/// 不给 CLI default_value，保证未传时才回落到配置文件 serve.bind。
+fn resolve_serve_bind(cli_bind: Option<String>, file_cfg: &config::Config) -> String {
+    if let Some(bind) = cli_bind {
+        return bind;
+    }
+    if !file_cfg.serve.bind.is_empty() {
+        return file_cfg.serve.bind.clone();
+    }
+    DEFAULT_BIND.to_string()
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -149,7 +184,8 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let file_cfg = config::load()?;
             let cfg = server::ServeConfig {
-                bind,
+                // CLI 显式 > 配置文件 > 内置默认 0.0.0.0
+                bind: resolve_serve_bind(bind, &file_cfg),
                 port: port.unwrap_or(file_cfg.serve.port),
                 password: password
                     .or({
@@ -255,7 +291,8 @@ fn mask_pw(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::mask_pw;
+    use super::{mask_pw, resolve_serve_bind, DEFAULT_BIND};
+    use crate::config::{ClientSection, Config, ServeSection};
 
     #[test]
     fn mask_pw_keeps_last_4_ascii() {
@@ -268,5 +305,46 @@ mod tests {
     fn mask_pw_multibyte_no_panic() {
         assert_eq!(mask_pw("中文密码测试"), "***密码测试");
         assert_eq!(mask_pw("中"), "***");
+    }
+
+    /// 构造带指定 serve.bind 的配置（供 --bind 回落链路单测用）
+    fn config_with_serve_bind(bind: &str) -> Config {
+        Config {
+            client: ClientSection::default(),
+            serve: ServeSection {
+                bind: bind.into(),
+                port: 18888,
+                password: String::new(),
+            },
+        }
+    }
+
+    /// CLI 未传 --bind + 配置 bind=127.0.0.1 → 取配置值
+    #[test]
+    fn bind_falls_back_to_config_when_cli_absent() {
+        let cfg = config_with_serve_bind("127.0.0.1");
+        assert_eq!(resolve_serve_bind(None, &cfg), "127.0.0.1");
+    }
+
+    /// CLI 显式 --bind 须覆盖配置
+    #[test]
+    fn bind_cli_overrides_config() {
+        let cfg = config_with_serve_bind("127.0.0.1");
+        assert_eq!(resolve_serve_bind(Some("0.0.0.0".into()), &cfg), "0.0.0.0");
+    }
+
+    /// CLI 与配置都未给 → 内置默认 0.0.0.0
+    #[test]
+    fn bind_defaults_when_both_absent() {
+        assert_eq!(resolve_serve_bind(None, &Config::default()), DEFAULT_BIND);
+        let empty = Config {
+            client: ClientSection::default(),
+            serve: ServeSection {
+                bind: String::new(),
+                port: 18888,
+                password: String::new(),
+            },
+        };
+        assert_eq!(resolve_serve_bind(None, &empty), DEFAULT_BIND);
     }
 }
