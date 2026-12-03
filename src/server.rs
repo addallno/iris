@@ -441,6 +441,7 @@ fn spawn_stream(
                 if stop_rx.has_changed().is_err() {
                     return;
                 }
+                util::ok(&format!("open#{stream_id} {addr:?}"));
                 pump_stream(stream_id, target, down_rx, out_tx, stop_rx).await;
             }
             Err(e) => {
@@ -650,6 +651,7 @@ async fn serve_socks5(
             return Err(e);
         }
     };
+    util::ok(&format!("{peer} -> {target:?}"));
     socks5_reply(&mut sock, 0x00).await?;
     relay(sock, target_stream, stats).await
 }
@@ -749,6 +751,7 @@ async fn serve_http(
             return Err(e);
         }
     };
+    util::ok(&format!("{peer} -> {addr:?}"));
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .map_err(|e| format!("写 200: {e}"))?;
@@ -782,29 +785,96 @@ fn check_target_host(host: &str) -> Result<(), String> {
 
 /// 双向中继：a=客户端，b=目标；up=a→b 计入 rx，down=b→a 计入 tx
 async fn relay(a: TcpStream, b: TcpStream, stats: &Arc<Stats>) -> Result<(), String> {
-    let (mut ar, mut aw) = a.into_split();
-    let (mut br, mut bw) = b.into_split();
+    let (mut ar, aw) = a.into_split();
+    let (mut br, bw) = b.into_split();
     let stats_up = stats.clone();
     let stats_down = stats.clone();
     let up = async move {
-        if let Ok(n) = tokio::io::copy(&mut ar, &mut bw).await {
-            stats_up.add_rx(n);
-        }
-        let _ = bw.shutdown().await;
+        let mut w = Counting { inner: bw, n: 0 };
+        let _ = tokio::io::copy(&mut ar, &mut w).await;
+        stats_up.add_rx(w.n);
+        let _ = w.inner.shutdown().await;
     };
     let down = async move {
-        if let Ok(n) = tokio::io::copy(&mut br, &mut aw).await {
-            stats_down.add_tx(n);
-        }
-        let _ = aw.shutdown().await;
+        let mut w = Counting { inner: aw, n: 0 };
+        let _ = tokio::io::copy(&mut br, &mut w).await;
+        stats_down.add_tx(w.n);
+        let _ = w.inner.shutdown().await;
     };
     tokio::join!(up, down);
     Ok(())
 }
 
+/// 统计已写出字节的写端
+///
+/// `tokio::io::copy` 出错时不返回已传字节数，客户端先关连接时下行业务
+/// 会整段丢失；这里在写端逐段累计，copy 成功或失败都能拿到真实字节数。
+struct Counting<W: tokio::io::AsyncWrite + Unpin> {
+    inner: W,
+    n: u64,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counting<W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(m)) => {
+                this.n += m as u64;
+                std::task::Poll::Ready(Ok(m))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 计数写端：对端中途关闭导致 copy 报错时，已写字节必须保留
+    #[tokio::test]
+    async fn counting_writer_keeps_bytes_on_copy_error() {
+        use tokio::io::AsyncReadExt;
+        let (sink, mut guard) = tokio::io::duplex(64);
+        let mut cw = Counting { inner: sink, n: 0 };
+        let h = tokio::spawn(async move {
+            let mut src = tokio::io::repeat(b'a').take(1000);
+            let r = tokio::io::copy(&mut src, &mut cw).await;
+            (r.is_err(), cw.n)
+        });
+        // 读走一部分再丢掉对端，制造写错误
+        let mut got = 0usize;
+        let mut buf = [0u8; 100];
+        while got < 100 {
+            let n = guard.read(&mut buf[got..]).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        drop(guard);
+        let (failed, n) = h.await.unwrap();
+        assert!(failed, "对端已关闭，copy 应报错");
+        assert!(n >= 100, "已写字节必须保留，实际: {n}");
+    }
 
     #[test]
     fn classify_first_byte() {

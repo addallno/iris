@@ -97,6 +97,12 @@ enum Cmd {
         /// 日志输出位置，前台缺省打屏幕
         #[arg(short = 'l', long = "log")]
         log: Option<std::path::PathBuf>,
+        /// 停止后台运行的 serve
+        #[arg(long = "stop")]
+        stop: bool,
+        /// 查看后台 serve 运行状态
+        #[arg(long = "status")]
+        status: bool,
     },
     /// 客户端接管
     Client {
@@ -160,7 +166,7 @@ const TOP_GROUPS: &[(&str, &[&str])] = &[
 
 /// help 底部示例段：(命令路径尾名, 示例文本)。恒开。
 const HELP_TAILS: &[(&str, &str)] = &[
-    ("serve", "Examples:\n  iris serve --port 18888\n  iris serve --bind 127.0.0.1 --password <pw>"),
+    ("serve", "Examples:\n  iris serve --port 18888\n  iris serve -D\n  iris serve --stop"),
     ("client", "Examples:\n  iris client run -- curl https://example.com\n  iris client shell"),
     ("run", "Examples:\n  iris client run -- curl https://example.com\n  iris client run --server 1.2.3.4:18888 -- git clone <repo>"),
     ("shell", "Examples:\n  iris client shell\n  iris client shell --server 1.2.3.4:18888"),
@@ -588,6 +594,134 @@ fn default_log_path() -> std::path::PathBuf {
     base.join("iris/serve.log")
 }
 
+/// PID 文件路径：与默认日志同目录的 `serve.pid`
+///
+/// 固定在 state 目录、与 `-l` 无关，保证任何一次 `--stop` 都能找到它。
+fn pid_path() -> std::path::PathBuf {
+    default_log_path().with_file_name("serve.pid")
+}
+
+/// 写 PID 文件：首行 PID，次行日志路径
+fn write_pid_file(pid: u32, log: &std::path::Path) -> Result<(), String> {
+    let p = pid_path();
+    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建目录 {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&p, format!("{pid}\n{}\n", log.display()))
+        .map_err(|e| format!("写 PID 文件 {}: {e}", p.display()))
+}
+
+/// 读 PID 文件：`(pid, 日志路径)`；缺失或损坏返回 None
+fn read_pid_file() -> Option<(i32, std::path::PathBuf)> {
+    let s = std::fs::read_to_string(pid_path()).ok()?;
+    parse_pid_file(&s)
+}
+
+/// 解析 PID 文件内容：首行 pid，次行日志路径，路径缺省回默认日志
+fn parse_pid_file(s: &str) -> Option<(i32, std::path::PathBuf)> {
+    let mut lines = s.lines();
+    let pid: i32 = lines.next()?.trim().parse().ok()?;
+    if pid <= 0 {
+        return None;
+    }
+    let log = lines
+        .next()
+        .filter(|l| !l.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_log_path);
+    Some((pid, log))
+}
+
+/// 进程是否存活：`kill(pid, 0)` 探测，EPERM 表示活着但无权限
+fn pid_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// `/proc/<pid>/cmdline` 的 NUL 分隔参数拼成空格串；读不到返回 None
+fn cmdline_of(pid: i32) -> Option<String> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(s.replace('\0', " "))
+}
+
+/// 判定 cmdline 是否是 iris serve：须含 iris 路径，且存在**独立参数** `serve`
+///
+/// 关键安全属性：
+/// * `iris client run ...` 载体进程含 iris 但没有独立的 serve 参数，永远不会被 `--stop` 误杀
+/// * `iris config set serve.port ...` 的 serve 埋在 `serve.port` 里，不算独立参数，不会误判
+fn is_iris_serve_cmd(cmd: &str) -> bool {
+    let mut has_iris = false;
+    let mut has_serve = false;
+    for tok in cmd.split_whitespace() {
+        if tok.contains("iris") {
+            has_iris = true;
+        }
+        if tok == "serve" {
+            has_serve = true;
+        }
+    }
+    has_iris && has_serve
+}
+
+/// 进程是否是 iris serve；cmdline 读不到时放行，避免卡死在停不掉的进程上
+fn is_iris_serve(pid: i32) -> bool {
+    match cmdline_of(pid) {
+        Some(c) => is_iris_serve_cmd(&c),
+        None => true,
+    }
+}
+
+/// 进程退出时，若 PID 文件记的是自己则删掉
+fn cleanup_own_pid() {
+    if let Some((pid, _)) = read_pid_file() {
+        if pid == std::process::id() as i32 {
+            let _ = std::fs::remove_file(pid_path());
+        }
+    }
+}
+
+/// `serve --status`：查活并报日志位置
+fn status_daemon() -> Result<(), String> {
+    let Some((pid, log)) = read_pid_file() else {
+        return Err("serve 未在运行，没有 PID 文件".into());
+    };
+    if pid_alive(pid) && is_iris_serve(pid) {
+        util::ok(&format!("运行中 PID {pid} · 日志 {}", log.display()));
+        Ok(())
+    } else {
+        let _ = std::fs::remove_file(pid_path());
+        Err(format!("serve 未在运行，PID {pid} 已退出，已清理 PID 文件"))
+    }
+}
+
+/// `serve --stop`：SIGTERM 优雅停止，进程自己打退出统计
+fn stop_daemon() -> Result<(), String> {
+    let Some((pid, log)) = read_pid_file() else {
+        return Err("serve 未在运行，没有 PID 文件".into());
+    };
+    if !pid_alive(pid) {
+        let _ = std::fs::remove_file(pid_path());
+        return Err(format!("serve 未在运行，PID {pid} 已退出，已清理 PID 文件"));
+    }
+    if !is_iris_serve(pid) {
+        return Err(format!("拒绝停止 PID {pid}：不是 iris serve 进程"));
+    }
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        util::ok(&format!(
+            "已发送停止信号 PID {pid} · 日志 {}",
+            log.display()
+        ));
+        Ok(())
+    } else {
+        Err(format!(
+            "停止 PID {pid} 失败: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
 /// `-D` 后台运行：重新拉起自身去掉该参数，父进程打印 PID 后退出
 ///
 /// 用「重新 spawn」而非 fork，避免在 tokio 运行时里 fork 的一堆坑；
@@ -600,6 +734,16 @@ fn spawn_daemon(
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+
+    // 已有活的 serve 则拒绝重复启动；陈旧 PID 文件顺手清理
+    if let Some((pid, _)) = read_pid_file() {
+        if pid_alive(pid) && is_iris_serve(pid) {
+            return Err(format!(
+                "已有 serve 在运行 PID {pid}，先 iris serve --stop 停掉它"
+            ));
+        }
+        let _ = std::fs::remove_file(pid_path());
+    }
 
     let exe = std::env::current_exe().map_err(|e| format!("获取可执行路径: {e}"))?;
     let log_path = log.clone().unwrap_or_else(default_log_path);
@@ -628,6 +772,10 @@ fn spawn_daemon(
         });
     }
     let child = cmd.spawn().map_err(|e| format!("启动后台进程: {e}"))?;
+    // 父进程写 PID 文件；写失败只降级提示，daemon 照常跑
+    if let Err(e) = write_pid_file(child.id(), &log_path) {
+        util::err(&format!("{e}，--stop 与 --status 不可用"));
+    }
     util::ok(&format!(
         "已后台运行 PID {} · 日志 {}",
         child.id(),
@@ -644,7 +792,15 @@ fn run(cli: Cli) -> Result<(), String> {
             password,
             daemon,
             log,
+            stop,
+            status,
         } => {
+            if stop {
+                return stop_daemon();
+            }
+            if status {
+                return status_daemon();
+            }
             if daemon {
                 // 后台运行：父进程拉起自身后立即退出，日志只能落文件
                 return spawn_daemon(&bind, &port, &password, &log);
@@ -666,7 +822,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     .ok_or("缺少密码：用 iris keygen --set 或 --password 指定")?,
             };
             let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-            rt.block_on(server::run(cfg))
+            let r = rt.block_on(server::run(cfg));
+            // 优雅退出：PID 文件记的是自己则清掉，不留陈旧文件
+            cleanup_own_pid();
+            r
         }
         Cmd::Client { cmd } => run_client(cmd),
         Cmd::Run {
@@ -847,8 +1006,47 @@ fn mask_pw(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask_pw, resolve_serve_bind, DEFAULT_BIND};
+    use super::{is_iris_serve_cmd, mask_pw, parse_pid_file, resolve_serve_bind, DEFAULT_BIND};
     use crate::config::{ClientSection, Config, ServeSection};
+
+    /// PID 文件内容解析：两行格式往返 + 缺日志行回退默认
+    #[test]
+    fn pid_file_roundtrip() {
+        let (pid, log) = parse_pid_file("12345\n/tmp/x/serve.log\n").unwrap();
+        assert_eq!(pid, 12345);
+        assert_eq!(log, std::path::PathBuf::from("/tmp/x/serve.log"));
+        let (pid2, log2) = parse_pid_file("77\n").unwrap();
+        assert_eq!(pid2, 77);
+        assert!(
+            log2.to_string_lossy().ends_with("iris/serve.log"),
+            "缺日志行应回退默认: {log2:?}"
+        );
+    }
+
+    /// 损坏的 PID 文件一律拒绝
+    #[test]
+    fn pid_file_rejects_garbage() {
+        for bad in ["", "abc\n", "-1\n", "0\n", "99999999999999\n", "   \n"] {
+            assert!(parse_pid_file(bad).is_none(), "应拒绝: {bad:?}");
+        }
+    }
+
+    /// cmdline 判定必须精确：载体进程与含 serve 字样的普通命令都不能被当成 serve
+    #[test]
+    fn iris_serve_cmd_matching_is_precise() {
+        // 应识别：真正的 serve 进程
+        assert!(is_iris_serve_cmd(
+            "iris serve --bind 127.0.0.1 -l /tmp/serve.log "
+        ));
+        assert!(is_iris_serve_cmd("/home/laplus/iris-x86_64 serve -D "));
+        // 绝不能识别：client run 载体——误杀它会连带杀掉上层应用
+        assert!(!is_iris_serve_cmd(
+            "/home/laplus/iris-x86_64 client run opencode "
+        ));
+        // 不能识别：serve 只是别的参数的一部分
+        assert!(!is_iris_serve_cmd("iris config set serve.port 18888 "));
+        assert!(!is_iris_serve_cmd("fish -c opencode "));
+    }
 
     #[test]
     fn mask_pw_keeps_last_4_ascii() {

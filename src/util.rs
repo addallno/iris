@@ -72,6 +72,7 @@ static LOGGER: std::sync::OnceLock<Logger> = std::sync::OnceLock::new();
 pub fn init_log(to_stderr: bool, path: Option<&std::path::Path>) -> Result<(), String> {
     let file = match path {
         Some(p) => {
+            rotate_if_big(p);
             if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)
                     .map_err(|e| format!("创建日志目录 {}: {e}", dir.display()))?;
@@ -88,6 +89,25 @@ pub fn init_log(to_stderr: bool, path: Option<&std::path::Path>) -> Result<(), S
     // 已初始化则忽略，避免重复设置报错
     let _ = LOGGER.set(Logger { to_stderr, file });
     Ok(())
+}
+
+/// 日志轮转阈值：达到该字节数就把当前日志改名归档
+pub const LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 打开日志前调用：文件 ≥ [`LOG_ROTATE_BYTES`] 时改名成 `<name>.1` 归档
+///
+/// `rename` 在同目录内是原子操作，且目标已存在时直接覆盖旧档；
+/// 归档失败不阻塞启动，继续追加原文件。
+pub fn rotate_if_big(path: &std::path::Path) {
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
+    };
+    if md.len() < LOG_ROTATE_BYTES {
+        return;
+    }
+    let mut bak = path.as_os_str().to_owned();
+    bak.push(".1");
+    let _ = std::fs::rename(path, std::path::Path::new(&bak));
 }
 
 /// 写一行日志：屏幕保持原格式，文件侧补时间戳便于事后排查
@@ -190,5 +210,39 @@ mod tests {
             assert_eq!(&t[8..9], ":", "格式 HH:MM:SS: {t}");
             assert_eq!(&t[11..12], ":", "格式 HH:MM:SS: {t}");
         }
+    }
+
+    /// 超阈值日志归档成 `.1`，原路径腾空
+    #[test]
+    fn rotate_moves_big_log_to_archive() {
+        let dir = std::env::temp_dir().join(format!("iris-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("serve.log");
+        let big = vec![b'x'; (LOG_ROTATE_BYTES + 10) as usize];
+        std::fs::write(&p, &big).unwrap();
+        rotate_if_big(&p);
+        assert!(!p.exists(), "超阈值日志应被移走");
+        let bak = dir.join("serve.log.1");
+        assert_eq!(
+            std::fs::metadata(&bak).unwrap().len(),
+            big.len() as u64,
+            "归档应保留原内容"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 小日志不动，也不产生归档
+    #[test]
+    fn rotate_keeps_small_log() {
+        let dir = std::env::temp_dir().join(format!("iris-rot2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("serve.log");
+        std::fs::write(&p, b"short").unwrap();
+        rotate_if_big(&p);
+        assert!(p.exists(), "小日志不应被归档");
+        assert!(!dir.join("serve.log.1").exists(), "不应产生归档文件");
+        // 不存在的文件静默返回
+        rotate_if_big(&dir.join("nope.log"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
